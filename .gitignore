@@ -1,0 +1,28 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.antigravity/
+.idea/
+
+# Python (apps/api)
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node (apps/web, when it exists)
+node_modules/
+.next/
+dist/
+build/
+
+# Environment secrets, never commit these
+.env
+.env.local
+*.env
+
+# Supabase local dev
+.supabase/
