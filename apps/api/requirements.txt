@@ -2,7 +2,9 @@ fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
 pydantic>=2.9.0
 pydantic-settings>=2.6.0
+email-validator>=2.2.0
 supabase>=2.9.0
+argon2-cffi>=23.1.0
 
 # Testing
 pytest>=8.3.0

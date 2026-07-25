@@ -1,23 +1,44 @@
 """
 Auth routes: /auth/register, /auth/salt, /auth/login
 
-Not implemented yet. Target: Phase 1.
+See ADR 0005 and PRD section 3.5 for the design rationale. Business logic
+lives in service.py, this file only wires HTTP to it.
 
-Design reference: PRD section 3.5, ADR 0001.
-
-Key points to implement here later:
-- /auth/register: stores kdf_salt and delegates password creation to
-  Supabase Auth, passing the client-derived Auth Hash as the "password"
-  (Supabase Auth's own bcrypt hashing satisfies the re-hash requirement).
-- /auth/salt: must be timing-safe. If the email is not found, still run a
-  dummy Argon2id computation with identical cost parameters before
-  responding, to prevent user enumeration via timing attack.
-- /auth/login: delegates to Supabase Auth, do not implement custom password
-  verification here.
+Known limitation, worth tracking: /auth/salt is timing-safe (a non-existent
+email triggers a dummy Argon2id computation plus padding so latency roughly
+matches the found path), but its response content still differs (200+salt
+vs 404) between an existing and non-existing account. This closes the
+timing side channel specifically, it does not make the endpoint fully
+enumeration-proof. Hardening this further to always return 200 with a
+deterministic fake salt for unknown emails is a reasonable Phase 2 follow-up
+if this becomes a concern.
 """
 
 from fastapi import APIRouter
 
+from src.auth.schemas import (
+    LoginRequest,
+    LoginResponse,
+    RegisterRequest,
+    RegisterResponse,
+    SaltRequest,
+    SaltResponse,
+)
+from src.auth.service import get_salt_for_email, login_user, register_user
+
 router = APIRouter(prefix="/auth", tags=["auth"])
 
-# Routes intentionally not defined yet, this module is a Phase 1 placeholder.
+
+@router.post("/register", response_model=RegisterResponse, status_code=201)
+def register(payload: RegisterRequest) -> RegisterResponse:
+    return register_user(payload)
+
+
+@router.post("/salt", response_model=SaltResponse)
+def get_salt(payload: SaltRequest) -> SaltResponse:
+    return get_salt_for_email(payload.email)
+
+
+@router.post("/login", response_model=LoginResponse)
+def login(payload: LoginRequest) -> LoginResponse:
+    return login_user(payload)
