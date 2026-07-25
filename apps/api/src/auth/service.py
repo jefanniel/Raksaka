@@ -128,7 +128,11 @@ def get_salt_for_email(email: str) -> SaltResponse:
         .execute()
     )
 
-    if result.data is None:
+    # Depending on postgrest-py version, a zero-row match with
+    # .maybe_single() can surface as either `result is None` or
+    # `result.data is None`. Guard both, this endpoint's whole point is to
+    # not distinguish "not found" from any other unhandled path.
+    if result is None or result.data is None:
         _run_dummy_kdf(DEFAULT_KDF_PARAMS)
         # Pad remaining time so total latency roughly matches the found path
         # even accounting for the DB round trip already spent above.

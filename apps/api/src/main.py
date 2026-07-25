@@ -10,6 +10,7 @@ from fastapi import FastAPI
 
 from src.auth.routes import router as auth_router
 from src.core.config import get_settings
+from src.vault.routes import router as vault_router
 
 app = FastAPI(
     title="Raksaka Vault Engine",
@@ -18,6 +19,7 @@ app = FastAPI(
 )
 
 app.include_router(auth_router)
+app.include_router(vault_router)
 
 
 @app.get("/health")
