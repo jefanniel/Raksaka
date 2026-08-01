@@ -47,3 +47,16 @@ class LoginResponse(BaseModel):
     access_token: str
     refresh_token: str
     user_id: str
+
+class RotatePasswordRequest(BaseModel):
+    new_kdf_salt: str = Field(..., description="Freshly generated salt, client-side")
+    new_auth_hash: str = Field(
+        ..., description="Client-derived Auth Hash from the NEW password, becomes the new Supabase Auth password"
+    )
+    new_wrapped_vault_key: str = Field(
+        ..., description="Vault Key re-wrapped with the new KEK (old KEK unwraps, new KEK wraps). Vault entries are untouched."
+    )
+
+
+class RotatePasswordResponse(BaseModel):
+    success: bool = True

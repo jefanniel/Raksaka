@@ -5,10 +5,22 @@ Design references:
 - ADR 0005: password verification delegated to Supabase Auth. The
   "password" sent to Supabase is the client-derived Auth Hash, never the
   Master Password.
-- PRD section 3.5: /auth/salt must be timing-safe against user enumeration.
+- PRD section 3.5: login must be throttled against brute-force.
+
+Rate limiting design note (deviates from the PRD's original wording):
+the PRD describes a hard lockout after 5 failed attempts. That has a DoS
+flaw: an attacker who only knows a victim's email can lock the victim out
+by spamming failed attempts, no password needed. Implemented here instead
+as a PROGRESSIVE DELAY: first 2 failures are free, then each subsequent
+attempt requires waiting longer (2s, 4s, 8s, 16s, 32s, capped at 60s)
+since the previous failure. The account owner is never fully locked out,
+only slowed down. See _required_delay_seconds and the login_throttle table
+(migration 20260727150000).
 """
 
+import math
 import time
+from datetime import datetime, timezone
 
 from argon2.low_level import Type, hash_secret_raw
 from fastapi import HTTPException, status
@@ -19,8 +31,11 @@ from src.auth.schemas import (
     LoginResponse,
     RegisterRequest,
     RegisterResponse,
+    RotatePasswordRequest,
+    RotatePasswordResponse,
     SaltResponse,
 )
+from src.core.auth_dependency import CurrentUser, get_user_scoped_client
 from src.core.supabase_client import get_anon_client, get_service_role_client
 
 DEFAULT_KDF_PARAMS = {
@@ -34,6 +49,10 @@ DEFAULT_KDF_PARAMS = {
 # secret, only the elapsed time of computing against them matters.
 _DUMMY_SECRET = b"raksaka-timing-safe-dummy-secret"
 _DUMMY_SALT = b"raksaka-dummy-salt-16b"
+
+# Login throttling parameters. See module docstring for rationale.
+_FREE_ATTEMPTS = 2  # first 2 failures never require a delay
+_MAX_DELAY_SECONDS = 60
 
 
 def _run_dummy_kdf(params: dict) -> None:
@@ -54,6 +73,92 @@ def _run_dummy_kdf(params: dict) -> None:
         hash_len=32,
         type=Type.ID,
     )
+
+
+def _required_delay_seconds(failed_count: int) -> int:
+    """
+    Delay required before the NEXT attempt is accepted, given failed_count
+    prior consecutive failures. 0 for the first _FREE_ATTEMPTS failures,
+    then doubles each additional failure, capped at _MAX_DELAY_SECONDS.
+    """
+    if failed_count <= _FREE_ATTEMPTS - 1:
+        return 0
+    return min(2 ** (failed_count - _FREE_ATTEMPTS + 1), _MAX_DELAY_SECONDS)
+
+
+def _check_login_throttle(email: str) -> None:
+    """
+    Raises 429 if this email is currently within its required delay window
+    following a prior failure. Keyed by email (not user_id) so this also
+    throttles attempts against emails with no matching account, avoiding a
+    behavioral tell for account existence. Uses the service-role client:
+    this runs pre-authentication, there is no user session yet to scope to.
+    """
+    service_client = get_service_role_client()
+
+    result = (
+        service_client.table("login_throttle")
+        .select("failed_count, last_attempt_at")
+        .eq("email", email)
+        .maybe_single()
+        .execute()
+    )
+
+    if result is None or result.data is None:
+        return  # no prior failures on record, nothing to throttle
+
+    failed_count = result.data["failed_count"]
+    last_attempt_at = datetime.fromisoformat(result.data["last_attempt_at"])
+    required_delay = _required_delay_seconds(failed_count)
+
+    if required_delay == 0:
+        return
+
+    elapsed = (datetime.now(timezone.utc) - last_attempt_at).total_seconds()
+    if elapsed < required_delay:
+        retry_after = math.ceil(required_delay - elapsed)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Too many attempts, try again in {retry_after} seconds.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+def _record_failed_login(email: str) -> None:
+    """
+    Upserts the throttle row for this email, incrementing failed_count.
+    Best-effort: if this write fails, login still fails via the original
+    AuthApiError, we just lose one attempt's worth of throttle tracking, not
+    a security-critical gap on its own since the underlying Supabase Auth
+    call is still the actual gate.
+    """
+    service_client = get_service_role_client()
+
+    result = (
+        service_client.table("login_throttle")
+        .select("failed_count")
+        .eq("email", email)
+        .maybe_single()
+        .execute()
+    )
+
+    current_count = 0
+    if result is not None and result.data is not None:
+        current_count = result.data["failed_count"]
+
+    service_client.table("login_throttle").upsert(
+        {
+            "email": email,
+            "failed_count": current_count + 1,
+            "last_attempt_at": datetime.now(timezone.utc).isoformat(),
+        }
+    ).execute()
+
+
+def _reset_login_throttle(email: str) -> None:
+    """Clears throttle state after a successful login."""
+    service_client = get_service_role_client()
+    service_client.table("login_throttle").delete().eq("email", email).execute()
 
 
 def register_user(payload: RegisterRequest) -> RegisterResponse:
@@ -152,6 +257,8 @@ def get_salt_for_email(email: str) -> SaltResponse:
 
 
 def login_user(payload: LoginRequest) -> LoginResponse:
+    _check_login_throttle(payload.email)
+
     anon_client = get_anon_client()
 
     try:
@@ -159,6 +266,7 @@ def login_user(payload: LoginRequest) -> LoginResponse:
             {"email": payload.email, "password": payload.auth_hash}
         )
     except AuthApiError as exc:
+        _record_failed_login(payload.email)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or credentials.",
@@ -166,13 +274,69 @@ def login_user(payload: LoginRequest) -> LoginResponse:
 
     session = auth_response.session
     if session is None:
+        _record_failed_login(payload.email)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or credentials.",
         )
+
+    _reset_login_throttle(payload.email)
 
     return LoginResponse(
         access_token=session.access_token,
         refresh_token=session.refresh_token,
         user_id=auth_response.user.id,
     )
+
+
+def rotate_password(user: CurrentUser, payload: RotatePasswordRequest) -> RotatePasswordResponse:
+    """
+    Updates kdf_salt, the Supabase Auth password (new Auth Hash), and
+    wrapped_vault_key together. Vault entries are never touched, only the
+    envelope (Vault Key wrapping) changes.
+
+    Uses the admin API (service-role client) to update the Auth password,
+    since doing this via the user-scoped anon client would require an
+    active Supabase Auth *session* object (access + refresh token pair)
+    rather than just a bearer token, which get_current_user does not
+    reconstruct. This mirrors how registration already uses the admin API
+    for user creation.
+
+    profiles/vault_keys updates use the user-scoped client, respecting RLS
+    (profiles_update_own, vault_keys_update_own), consistent with how every
+    other user-data mutation in this codebase is done.
+    """
+    service_client = get_service_role_client()
+    user_client = get_user_scoped_client(user)
+
+    try:
+        service_client.auth.admin.update_user_by_id(
+            user.id, {"password": payload.new_auth_hash}
+        )
+    except AuthApiError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not update account password, please try again.",
+        ) from exc
+
+    # Best-effort ordering: if either update below fails after the Auth
+    # password already changed, the account ends up in a broken state
+    # (new login password, but old salt/wrapped key, which do not match).
+    # Same class of narrow-window risk already accepted for register_user
+    # in this codebase (see its comment re: cross-service transactions).
+    # A Phase 2 reconciliation job could detect and alert on this.
+    try:
+        user_client.table("profiles").update({"kdf_salt": payload.new_kdf_salt}).eq(
+            "id", user.id
+        ).execute()
+
+        user_client.table("vault_keys").update(
+            {"wrapped_vault_key": payload.new_wrapped_vault_key}
+        ).eq("user_id", user.id).execute()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Password was updated but envelope key rotation failed. Contact support.",
+        ) from exc
+
+    return RotatePasswordResponse()

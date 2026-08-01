@@ -42,3 +42,17 @@ def get_salt(payload: SaltRequest) -> SaltResponse:
 @router.post("/login", response_model=LoginResponse)
 def login(payload: LoginRequest) -> LoginResponse:
     return login_user(payload)
+
+from fastapi import Depends  # add to existing import if not already there
+
+from src.auth.schemas import RotatePasswordRequest, RotatePasswordResponse  # add to existing import block
+from src.auth.service import rotate_password  # add to existing import block
+from src.core.auth_dependency import CurrentUser, get_current_user  # new import
+
+
+@router.post("/rotate-password", response_model=RotatePasswordResponse)
+def rotate_password_route(
+    payload: RotatePasswordRequest,
+    user: CurrentUser = Depends(get_current_user),
+) -> RotatePasswordResponse:
+    return rotate_password(user, payload)
