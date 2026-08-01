@@ -1,7 +1,7 @@
 # Raksaka API
 
 FastAPI backend. Stores ciphertext only, never plaintext credentials, per
-docs/prd/PRD_Resafe_Vault_Engine.md.
+docs/prd/Raksaka.md.
 
 ## Status
 Phase 1 in progress: auth and vault store/retrieve, no AI yet.
