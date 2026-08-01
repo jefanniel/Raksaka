@@ -1,11 +1,3 @@
-"""
-Vault request/response schemas.
-
-Critical constraint, per ADR 0004: VaultQueryResponse must never include
-encrypted_payload. Only VaultRetrieveResponse may carry ciphertext, and only
-after the client has completed HITL confirmation.
-"""
-
 from pydantic import BaseModel, Field
 
 
@@ -39,3 +31,11 @@ class VaultQueryResponse(BaseModel):
 class VaultRetrieveResponse(BaseModel):
     uuid: str
     encrypted_payload: str
+
+
+class VaultKeyResponse(BaseModel):
+    wrapped_vault_key: str = Field(
+        ...,
+        description="Base64-encoded, packed [iv][wrapped key] blob. "
+        "Opaque to the server, only meaningful to the client's KEK.",
+    )
