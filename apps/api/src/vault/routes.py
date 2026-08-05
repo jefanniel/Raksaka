@@ -5,25 +5,41 @@ from src.vault.schemas import (
     VaultEntryCreateRequest,
     VaultEntryCreateResponse,
     VaultKeyResponse,
+    VaultQueryRequest,
     VaultQueryResponse,
     VaultRetrieveResponse,
 )
-from src.vault.service import create_entry, get_vault_key, list_entries, retrieve_entry
+from src.vault.service import create_entry, get_vault_key, list_entries, retrieve_entry, semantic_query
 
 router = APIRouter(prefix="/vault", tags=["vault"])
 
 
 @router.post("/entries", response_model=VaultEntryCreateResponse, status_code=201)
-def create_vault_entry(
+async def create_vault_entry(
     payload: VaultEntryCreateRequest,
     user: CurrentUser = Depends(get_current_user),
 ) -> VaultEntryCreateResponse:
-    return create_entry(user, payload)
+    return await create_entry(user, payload)
+
+
+@router.get("/entries", response_model=VaultQueryResponse)
+def browse_vault_entries(user: CurrentUser = Depends(get_current_user)) -> VaultQueryResponse:
+    """Manual browse: lists all entries unranked. Used by the client both
+    for ordinary manual browsing and as the fallback UI when POST /vault/query
+    returns ai_unavailable=True (PRD 4.2)."""
+    return list_entries(user)
 
 
 @router.post("/query", response_model=VaultQueryResponse)
-def query_vault(user: CurrentUser = Depends(get_current_user)) -> VaultQueryResponse:
-    return list_entries(user)
+async def query_vault(
+    payload: VaultQueryRequest,
+    user: CurrentUser = Depends(get_current_user),
+) -> VaultQueryResponse:
+    """Semantic search (Pilar 2): embeds payload.prompt and returns
+    candidates per the 3-tier confidence threshold (PRD 4.3). Never returns
+    encrypted_payload (HITL, PRD 4.4), client must call
+    GET /vault/retrieve/{entry_id} after explicit user confirmation."""
+    return await semantic_query(user, payload)
 
 
 @router.get("/retrieve/{entry_id}", response_model=VaultRetrieveResponse)

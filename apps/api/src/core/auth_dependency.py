@@ -66,3 +66,17 @@ def get_user_scoped_client(user: CurrentUser) -> Client:
     client = create_client(settings.supabase_url, settings.supabase_anon_key)
     client.postgrest.auth(user.access_token)
     return client
+
+def get_service_client() -> Client:
+    """
+    Returns a Supabase client authenticated with the service-role key,
+    which bypasses RLS entirely.
+ 
+    Use ONLY for tables that are intentionally RLS-enabled-with-no-policies
+    and backend-only by design (currently: vault_vectors, per ADR 0003/0006).
+    Never use this for vault_entries, vault_keys, profiles, or any other
+    user-owned table -- those must go through get_user_scoped_client so RLS
+    stays the actual access boundary.
+    """
+    settings = get_settings()
+    return create_client(settings.supabase_url, settings.supabase_service_role_key)

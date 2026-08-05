@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class VaultEntryCreateRequest(BaseModel):
@@ -16,6 +16,26 @@ class VaultEntryCreateResponse(BaseModel):
 class VaultQueryCandidate(BaseModel):
     uuid: str
     category_label: str
+
+MAX_QUERY_PROMPT_LENGTH = 500
+class VaultQueryRequest(BaseModel):
+    """Input for POST /vault/query (Pilar 2 semantic search).
+ 
+    Per PRD 4.5 (anti prompt-injection intra-user): this is the only shape
+    of freeform text allowed to reach the embedding engine. Length-capped
+    and blank-rejected here at the API boundary, before it ever touches
+    the AI router service layer.
+    """
+ 
+    prompt: str = Field(..., min_length=1, max_length=MAX_QUERY_PROMPT_LENGTH)
+ 
+    @field_validator("prompt")
+    @classmethod
+    def strip_and_reject_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("prompt must not be blank or whitespace-only.")
+        return stripped
 
 
 class VaultQueryResponse(BaseModel):
