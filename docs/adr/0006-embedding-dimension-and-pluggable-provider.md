@@ -6,8 +6,8 @@
 ADR 0002 already decided the Contextual Router uses embedding-based similarity search via `pgvector`, not a generative LLM per query. That ADR did not fix a specific model or vector dimension. The PRD's database schema (section 6) lists `vault_vectors.embedding` as `VECTOR(1536)`, which happens to match OpenAI's `text-embedding-3-small` output size, but this was a placeholder from the initial draft, not a deliberate model choice.
 
 The actual default embedding provider chosen for Pilar 2 is `nomic-embed-text`, a self-hosted open-source model, for two reasons:
-1. It keeps prompt text (and its embedding computation) inside infrastructure Jefanniel controls by default, reducing metadata exposure to third-party APIs, consistent with ADR 0002's stated benefit ("can later run on a self hosted embedding model, reducing metadata exposure to third party APIs").
-2. Jefanniel wants the system to remain pluggable, allowing an API-based provider (e.g. OpenAI) to be swapped in later via an environment variable, without a full rewrite.
+1. It keeps prompt text (and its embedding computation) inside infrastructure I control by default, reducing metadata exposure to third-party APIs, consistent with ADR 0002's stated benefit ("can later run on a self hosted embedding model, reducing metadata exposure to third party APIs").
+2. I want the system to remain pluggable, allowing an API-based provider (e.g. OpenAI) to be swapped in later via an environment variable, without a full rewrite.
 
 The problem: `nomic-embed-text` outputs 768-dimensional vectors, while the PRD schema specifies `VECTOR(1536)`. `pgvector` requires a fixed dimension per column, set at migration time. A single column cannot transparently store vectors of two different dimensions, and there is no runtime-dynamic dimension option in `pgvector` as of this writing. This is a blocking decision: no Pilar 2 code (migration, service layer, or endpoint) can proceed until the column dimension is fixed.
 
