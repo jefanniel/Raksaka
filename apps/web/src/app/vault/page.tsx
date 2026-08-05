@@ -20,6 +20,7 @@ import {
     fetchAndUnwrapVaultKey,
     fetchCategories,
     listEntries,
+    queryVault,
     createEntry,
     retrieveEntry,
     type Category,
@@ -35,6 +36,11 @@ export default function VaultPage() {
 
     const [categories, setCategories] = useState<Category[]>([]);
     const [entries, setEntries] = useState<EntryCandidate[]>([]);
+    const [allEntries, setAllEntries] = useState<EntryCandidate[]>([]); // full browse list, untouched by search
+    const [searchPrompt, setSearchPrompt] = useState('');
+    const [searching, setSearching] = useState(false);
+    const [searchActive, setSearchActive] = useState(false);
+    const [aiUnavailableNotice, setAiUnavailableNotice] = useState(false);
 
     // Add-entry form state
     const [showAddForm, setShowAddForm] = useState(false);
@@ -75,6 +81,7 @@ export default function VaultPage() {
                     listEntries(session.accessToken),
                 ]);
                 setCategories(cats);
+                setAllEntries(ents);
                 setEntries(ents);
                 if (cats.length > 0) setNewEntryCategoryId(cats[0].id);
             } catch (err) {
@@ -92,7 +99,11 @@ export default function VaultPage() {
         const session = getSession();
         if (!session) return;
         const ents = await listEntries(session.accessToken);
+        setAllEntries(ents);
         setEntries(ents);
+        setSearchActive(false);
+        setSearchPrompt('');
+        setAiUnavailableNotice(false);
     }
 
     async function handleAddEntry(e: React.FormEvent) {
@@ -118,6 +129,40 @@ export default function VaultPage() {
         } finally {
             setSubmittingEntry(false);
         }
+    }
+
+    async function handleSearch(e: React.FormEvent) {
+        e.preventDefault();
+        const session = getSession();
+        if (!session || !searchPrompt.trim()) return;
+
+        setSearching(true);
+        setError(null);
+        setAiUnavailableNotice(false);
+        try {
+            const result = await queryVault(session.accessToken, searchPrompt.trim());
+            if (result.aiUnavailable) {
+                // PRD 4.2 fail-safe: fall back to manual browse, but tell the
+                // user why they're seeing the full list instead of search
+                // results.
+                setAiUnavailableNotice(true);
+                setEntries(allEntries);
+            } else {
+                setEntries(result.candidates);
+            }
+            setSearchActive(true);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Search failed.');
+        } finally {
+            setSearching(false);
+        }
+    }
+
+    function handleClearSearch() {
+        setSearchPrompt('');
+        setSearchActive(false);
+        setAiUnavailableNotice(false);
+        setEntries(allEntries);
     }
 
     // Step 1 of HITL: user clicks an entry, we only ask for confirmation here.
@@ -325,9 +370,46 @@ export default function VaultPage() {
                 )}
             </section>
 
+            <section style={{ marginTop: 24 }}>
+                <form onSubmit={handleSearch} style={{ display: 'flex', gap: 8 }}>
+                    <input
+                        placeholder="Search your vault (e.g. 'my BCA banking login')"
+                        value={searchPrompt}
+                        onChange={(e) => setSearchPrompt(e.target.value)}
+                        style={{ flex: 1, padding: 10 }}
+                        maxLength={500}
+                    />
+                    <button type="submit" disabled={searching || !searchPrompt.trim()} style={{ padding: '10px 16px' }}>
+                        {searching ? 'Searching...' : 'Search'}
+                    </button>
+                    {searchActive && (
+                        <button type="button" onClick={handleClearSearch} style={{ padding: '10px 16px' }}>
+                            Clear
+                        </button>
+                    )}
+                </form>
+                {aiUnavailableNotice && (
+                    <p style={{ color: '#a15c00', fontSize: 13, marginTop: 8 }}>
+                        AI search is temporarily unavailable, showing all entries instead.
+                    </p>
+                )}
+                {searchActive && !aiUnavailableNotice && (
+                    <p style={{ color: '#666', fontSize: 13, marginTop: 8 }}>
+                        Showing search results for &quot;{searchPrompt}&quot;.
+                        {entries.length === 0 && ' No confident match, try browsing manually or rephrasing.'}
+                    </p>
+                )}
+            </section>
+
             <section style={{ marginTop: 32 }}>
-                <h2 style={{ fontSize: 16 }}>Entries ({entries.length})</h2>
-                {entries.length === 0 && <p style={{ color: '#666' }}>No entries yet.</p>}
+                <h2 style={{ fontSize: 16 }}>
+                    {searchActive ? `Search results (${entries.length})` : `Entries (${entries.length})`}
+                </h2>
+                {entries.length === 0 && (
+                    <p style={{ color: '#666' }}>
+                        {searchActive ? 'No matching entries.' : 'No entries yet.'}
+                    </p>
+                )}
                 <ul style={{ listStyle: 'none', padding: 0 }}>
                     {entries.map((entry) => (
                         <li key={entry.uuid} style={{ marginBottom: 8 }}>

@@ -83,10 +83,12 @@ export type EntryCandidate = {
 };
 
 export async function listEntries(accessToken: string): Promise<EntryCandidate[]> {
-    const response = await fetch(`${API_BASE_URL}/vault/query`, {
-        method: 'POST',
+    // Manual browse (PRD 4.2 fallback UI, and ordinary browsing). Moved from
+    // POST /vault/query to GET /vault/entries once /vault/query became true
+    // semantic search (Pilar 2). Response shape (candidates[]) is unchanged.
+    const response = await fetch(`${API_BASE_URL}/vault/entries`, {
+        method: 'GET',
         headers: authHeaders(accessToken),
-        body: JSON.stringify({}),
     });
 
     if (!response.ok) {
@@ -148,4 +150,34 @@ export async function retrieveEntry(
     const data = await response.json();
     const plaintext = await decryptEntry(vaultKey, data.encrypted_payload);
     return JSON.parse(plaintext);
+}
+
+export interface QueryResult {
+    candidates: EntryCandidate[];
+    aiUnavailable: boolean;
+}
+
+export async function queryVault(accessToken: string, prompt: string): Promise<QueryResult> {
+    // Semantic search (Pilar 2 / Contextual Router). Per PRD 4.4 (HITL),
+    // this never returns ciphertext, only {uuid, category_label} candidates.
+    // Per PRD 4.2, aiUnavailable=true means the embedding provider was down;
+    // the caller should fall back to listEntries() for manual browse.
+    const response = await fetch(`${API_BASE_URL}/vault/query`, {
+        method: 'POST',
+        headers: authHeaders(accessToken),
+        body: JSON.stringify({ prompt }),
+    });
+
+    if (!response.ok) {
+        throw new Error(await parseErrorDetail(response));
+    }
+
+    const data = await response.json();
+    return {
+        candidates: data.candidates.map((c: { uuid: string; category_label: string }) => ({
+            uuid: c.uuid,
+            categoryLabel: c.category_label,
+        })),
+        aiUnavailable: data.ai_unavailable,
+    };
 }
