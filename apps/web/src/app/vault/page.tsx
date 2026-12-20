@@ -8,6 +8,9 @@
  * HITL enforcement (PRD 4.4 / ADR 0004): selecting an entry only triggers a
  * confirmation prompt before calling retrieveEntry().
  *
+ * Revealed credentials are masked by default, offer one-click copy, support
+ * audited Edit/Delete, and auto-hide after 30 seconds (paused while editing).
+ *
  * Export (Pillar 3, PRD 5 / ADR 0008-0011): entries selected via checkbox are
  * exported through ExportModal, which passes only ciphertext and the CryptoKey
  * into the isolated export worker.
@@ -27,6 +30,8 @@ import {
     queryVault,
     createEntry,
     retrieveEntry,
+    updateEntry,
+    deleteEntry,
     type Category,
     type EntryCandidate,
     type EntryPlaintext,
@@ -35,6 +40,13 @@ import {
 import { ExportModal } from '@/components/export/ExportModal';
 
 const MIN_MASTER_PASSWORD_LENGTH = 12;
+const AUTO_HIDE_SECONDS = 30;
+
+type RevealedEntry = {
+    uuid: string;
+    categoryLabel: string;
+    plaintext: EntryPlaintext;
+};
 
 export default function VaultPage() {
     const router = useRouter();
@@ -60,10 +72,24 @@ export default function VaultPage() {
     const [newEntryCategoryId, setNewEntryCategoryId] = useState('');
     const [submittingEntry, setSubmittingEntry] = useState(false);
 
-    // HITL confirmation + reveal state
+    // HITL confirmation + revealed entry state
     const [pendingConfirmEntry, setPendingConfirmEntry] = useState<EntryCandidate | null>(null);
-    const [revealed, setRevealed] = useState<EntryPlaintext | null>(null);
+    const [revealedEntry, setRevealedEntry] = useState<RevealedEntry | null>(null);
     const [revealing, setRevealing] = useState(false);
+    const [showPassword, setShowPassword] = useState(false);
+    const [copiedField, setCopiedField] = useState<'username' | 'password' | null>(null);
+    const [secondsLeft, setSecondsLeft] = useState(AUTO_HIDE_SECONDS);
+
+    // Edit & Delete state
+    const [isEditing, setIsEditing] = useState(false);
+    const [editLabel, setEditLabel] = useState('');
+    const [editCategoryId, setEditCategoryId] = useState('');
+    const [editUsername, setEditUsername] = useState('');
+    const [editPassword, setEditPassword] = useState('');
+    const [editNotes, setEditNotes] = useState('');
+    const [savingEdit, setSavingEdit] = useState(false);
+    const [pendingDeleteEntry, setPendingDeleteEntry] = useState<RevealedEntry | null>(null);
+    const [deleting, setDeleting] = useState(false);
 
     // Password rotation state
     const [showRotateForm, setShowRotateForm] = useState(false);
@@ -80,6 +106,14 @@ export default function VaultPage() {
         clearSession();
         router.push('/login?expired=1');
     }, [router]);
+
+    const hideRevealedEntry = useCallback(() => {
+        setRevealedEntry(null);
+        setShowPassword(false);
+        setCopiedField(null);
+        setIsEditing(false);
+        setSecondsLeft(AUTO_HIDE_SECONDS);
+    }, []);
 
     useEffect(() => {
         async function init() {
@@ -122,6 +156,33 @@ export default function VaultPage() {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
+    // Auto-hide revealed credentials after AUTO_HIDE_SECONDS (paused during edit).
+    useEffect(() => {
+        if (!revealedEntry || isEditing || pendingDeleteEntry) return;
+
+        const interval = setInterval(() => {
+            setSecondsLeft((prev) => {
+                if (prev <= 1) {
+                    clearInterval(interval);
+                    setRevealedEntry(null);
+                    setShowPassword(false);
+                    setCopiedField(null);
+                    return AUTO_HIDE_SECONDS;
+                }
+                return prev - 1;
+            });
+        }, 1000);
+
+        return () => clearInterval(interval);
+    }, [revealedEntry, isEditing, pendingDeleteEntry]);
+
+    // Clear transient "Copied" indicator after 2 seconds.
+    useEffect(() => {
+        if (!copiedField) return;
+        const timer = setTimeout(() => setCopiedField(null), 2000);
+        return () => clearTimeout(timer);
+    }, [copiedField]);
+
     async function refreshEntries() {
         const session = getSession();
         if (!session) {
@@ -146,12 +207,18 @@ export default function VaultPage() {
         setSubmittingEntry(true);
         setError(null);
         try {
-            await createEntry(session.accessToken, session.vaultKey, session.userId, newEntryCategoryId, {
-                label: newEntryLabel,
-                username: newEntryUsername,
-                password: newEntryPassword,
-                notes: newEntryNotes.trim() ? newEntryNotes : undefined,
-            });
+            await createEntry(
+                session.accessToken,
+                session.vaultKey,
+                session.userId,
+                newEntryCategoryId,
+                {
+                    label: newEntryLabel,
+                    username: newEntryUsername,
+                    password: newEntryPassword,
+                    notes: newEntryNotes.trim() ? newEntryNotes : undefined,
+                },
+            );
             setNewEntryLabel('');
             setNewEntryUsername('');
             setNewEntryPassword('');
@@ -210,7 +277,7 @@ export default function VaultPage() {
     }
 
     function handleEntryClick(entry: EntryCandidate) {
-        setRevealed(null);
+        hideRevealedEntry();
         setPendingConfirmEntry(entry);
     }
 
@@ -218,6 +285,7 @@ export default function VaultPage() {
         const session = getSession();
         if (!session || !session.vaultKey || !pendingConfirmEntry) return;
 
+        const target = pendingConfirmEntry;
         setRevealing(true);
         setError(null);
         try {
@@ -225,9 +293,17 @@ export default function VaultPage() {
                 session.accessToken,
                 session.vaultKey,
                 session.userId,
-                pendingConfirmEntry.uuid,
+                target.uuid,
             );
-            setRevealed(plaintext);
+            setRevealedEntry({
+                uuid: target.uuid,
+                categoryLabel: target.categoryLabel,
+                plaintext,
+            });
+            setShowPassword(false);
+            setCopiedField(null);
+            setIsEditing(false);
+            setSecondsLeft(AUTO_HIDE_SECONDS);
             setPendingConfirmEntry(null);
         } catch (err) {
             if (err instanceof SessionExpiredError) {
@@ -238,6 +314,96 @@ export default function VaultPage() {
             setPendingConfirmEntry(null);
         } finally {
             setRevealing(false);
+        }
+    }
+
+    async function handleCopy(field: 'username' | 'password', value: string) {
+        try {
+            await navigator.clipboard.writeText(value);
+            setCopiedField(field);
+        } catch {
+            setError('Could not copy to clipboard.');
+        }
+    }
+
+    function handleStartEdit() {
+        if (!revealedEntry) return;
+        const matchedCat = categories.find((c) => c.label === revealedEntry.categoryLabel);
+        setEditLabel(revealedEntry.plaintext.label);
+        setEditCategoryId(matchedCat?.id ?? categories[0]?.id ?? '');
+        setEditUsername(revealedEntry.plaintext.username);
+        setEditPassword(revealedEntry.plaintext.password);
+        setEditNotes(revealedEntry.plaintext.notes ?? '');
+        setIsEditing(true);
+        setError(null);
+    }
+
+    async function handleSaveEdit(e: React.FormEvent) {
+        e.preventDefault();
+        const session = getSession();
+        if (!session || !session.vaultKey || !revealedEntry) return;
+
+        const updatedPlaintext: EntryPlaintext = {
+            label: editLabel,
+            username: editUsername,
+            password: editPassword,
+            notes: editNotes.trim() ? editNotes : undefined,
+        };
+
+        setSavingEdit(true);
+        setError(null);
+        try {
+            await updateEntry(
+                session.accessToken,
+                session.vaultKey,
+                session.userId,
+                revealedEntry.uuid,
+                editCategoryId,
+                updatedPlaintext,
+            );
+            const newCategoryLabel =
+                categories.find((c) => c.id === editCategoryId)?.label ??
+                revealedEntry.categoryLabel;
+            setRevealedEntry({
+                uuid: revealedEntry.uuid,
+                categoryLabel: newCategoryLabel,
+                plaintext: updatedPlaintext,
+            });
+            setIsEditing(false);
+            setShowPassword(false);
+            setSecondsLeft(AUTO_HIDE_SECONDS);
+            await refreshEntries();
+        } catch (err) {
+            if (err instanceof SessionExpiredError) {
+                handleSessionExpired();
+                return;
+            }
+            setError(err instanceof Error ? err.message : 'Failed to update entry.');
+        } finally {
+            setSavingEdit(false);
+        }
+    }
+
+    async function handleConfirmDelete() {
+        const session = getSession();
+        if (!session || !pendingDeleteEntry) return;
+
+        setDeleting(true);
+        setError(null);
+        try {
+            await deleteEntry(session.accessToken, pendingDeleteEntry.uuid);
+            setPendingDeleteEntry(null);
+            hideRevealedEntry();
+            await refreshEntries();
+        } catch (err) {
+            if (err instanceof SessionExpiredError) {
+                handleSessionExpired();
+                return;
+            }
+            setError(err instanceof Error ? err.message : 'Failed to delete entry.');
+            setPendingDeleteEntry(null);
+        } finally {
+            setDeleting(false);
         }
     }
 
@@ -593,30 +759,210 @@ export default function VaultPage() {
                 </div>
             )}
 
-            {revealed && (
-                <section className="mt-6 space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-neutral-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-neutral-100">
-                    <p className="font-semibold">{revealed.label}</p>
-                    <p>
-                        <span className="text-neutral-500">Username:</span>{' '}
-                        <span className="font-mono">{revealed.username}</span>
-                    </p>
-                    <p>
-                        <span className="text-neutral-500">Password:</span>{' '}
-                        <span className="font-mono">{revealed.password}</span>
-                    </p>
-                    {revealed.notes && (
-                        <p>
-                            <span className="text-neutral-500">Notes:</span> {revealed.notes}
+            {revealedEntry && !isEditing && (
+                <section className="mt-6 space-y-3 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-neutral-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-neutral-100">
+                    <div className="flex items-start justify-between gap-2">
+                        <div>
+                            <p className="font-semibold">{revealedEntry.plaintext.label}</p>
+                            <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                                {revealedEntry.categoryLabel}
+                            </p>
+                        </div>
+                        <span className="text-xs font-medium text-amber-800 dark:text-amber-300">
+                            Auto-hides in {secondsLeft}s
+                        </span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                        <p className="min-w-0 break-all">
+                            <span className="text-neutral-500 dark:text-neutral-400">
+                                Username:
+                            </span>{' '}
+                            <span className="font-mono">{revealedEntry.plaintext.username}</span>
+                        </p>
+                        <button
+                            type="button"
+                            onClick={() =>
+                                handleCopy('username', revealedEntry.plaintext.username)
+                            }
+                            className="shrink-0 rounded border border-neutral-400 px-2.5 py-1 text-xs hover:bg-neutral-200/50 dark:border-neutral-600"
+                        >
+                            {copiedField === 'username' ? 'Copied' : 'Copy'}
+                        </button>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                        <p className="min-w-0 break-all">
+                            <span className="text-neutral-500 dark:text-neutral-400">
+                                Password:
+                            </span>{' '}
+                            <span className="font-mono">
+                                {showPassword ? revealedEntry.plaintext.password : '••••••••'}
+                            </span>
+                        </p>
+                        <div className="flex shrink-0 gap-1.5">
+                            <button
+                                type="button"
+                                onClick={() => setShowPassword((v) => !v)}
+                                className="rounded border border-neutral-400 px-2.5 py-1 text-xs hover:bg-neutral-200/50 dark:border-neutral-600"
+                            >
+                                {showPassword ? 'Hide' : 'Show'}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() =>
+                                    handleCopy('password', revealedEntry.plaintext.password)
+                                }
+                                className="rounded border border-neutral-400 px-2.5 py-1 text-xs hover:bg-neutral-200/50 dark:border-neutral-600"
+                            >
+                                {copiedField === 'password' ? 'Copied' : 'Copy'}
+                            </button>
+                        </div>
+                    </div>
+
+                    {revealedEntry.plaintext.notes && (
+                        <p className="whitespace-pre-wrap">
+                            <span className="text-neutral-500 dark:text-neutral-400">Notes:</span>{' '}
+                            {revealedEntry.plaintext.notes}
                         </p>
                     )}
-                    <button
-                        type="button"
-                        onClick={() => setRevealed(null)}
-                        className="mt-2 rounded-md border border-neutral-400 px-3 py-1.5 text-xs hover:bg-neutral-200/50 dark:border-neutral-600"
-                    >
-                        Hide
-                    </button>
+
+                    <div className="flex flex-wrap gap-2 pt-1">
+                        <button
+                            type="button"
+                            onClick={handleStartEdit}
+                            className="rounded-md border border-neutral-400 px-3 py-1.5 text-xs font-medium hover:bg-neutral-200/50 dark:border-neutral-600"
+                        >
+                            Edit
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setPendingDeleteEntry(revealedEntry)}
+                            className="rounded-md border border-red-400 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100/70 dark:border-red-800 dark:text-red-300 dark:hover:bg-red-950/60"
+                        >
+                            Delete
+                        </button>
+                        <button
+                            type="button"
+                            onClick={hideRevealedEntry}
+                            className="ml-auto rounded-md border border-neutral-400 px-3 py-1.5 text-xs hover:bg-neutral-200/50 dark:border-neutral-600"
+                        >
+                            Hide now
+                        </button>
+                    </div>
                 </section>
+            )}
+
+            {revealedEntry && isEditing && (
+                <form
+                    onSubmit={handleSaveEdit}
+                    className="mt-6 space-y-3 rounded-lg border border-neutral-300 bg-white p-4 dark:border-neutral-700 dark:bg-neutral-900"
+                >
+                    <h3 className="text-sm font-semibold">Edit entry</h3>
+                    <label className="block space-y-1">
+                        <span className="text-sm font-medium">Label</span>
+                        <input
+                            required
+                            value={editLabel}
+                            onChange={(e) => setEditLabel(e.target.value)}
+                            className="w-full rounded-md border border-neutral-300 bg-transparent px-3 py-2 text-sm dark:border-neutral-700"
+                        />
+                    </label>
+                    <label className="block space-y-1">
+                        <span className="text-sm font-medium">Category</span>
+                        <select
+                            required
+                            value={editCategoryId}
+                            onChange={(e) => setEditCategoryId(e.target.value)}
+                            className="w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-sm dark:border-neutral-700 dark:bg-neutral-900"
+                        >
+                            {categories.map((cat) => (
+                                <option key={cat.id} value={cat.id}>
+                                    {cat.label}
+                                </option>
+                            ))}
+                        </select>
+                    </label>
+                    <label className="block space-y-1">
+                        <span className="text-sm font-medium">Username</span>
+                        <input
+                            required
+                            value={editUsername}
+                            onChange={(e) => setEditUsername(e.target.value)}
+                            className="w-full rounded-md border border-neutral-300 bg-transparent px-3 py-2 text-sm dark:border-neutral-700"
+                        />
+                    </label>
+                    <label className="block space-y-1">
+                        <span className="text-sm font-medium">Password</span>
+                        <input
+                            required
+                            type="password"
+                            value={editPassword}
+                            onChange={(e) => setEditPassword(e.target.value)}
+                            className="w-full rounded-md border border-neutral-300 bg-transparent px-3 py-2 text-sm dark:border-neutral-700"
+                        />
+                    </label>
+                    <label className="block space-y-1">
+                        <span className="text-sm font-medium">Notes (optional)</span>
+                        <textarea
+                            rows={2}
+                            value={editNotes}
+                            onChange={(e) => setEditNotes(e.target.value)}
+                            className="w-full rounded-md border border-neutral-300 bg-transparent px-3 py-2 text-sm dark:border-neutral-700"
+                        />
+                    </label>
+                    <div className="flex gap-2">
+                        <button
+                            type="submit"
+                            disabled={savingEdit}
+                            className="rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-800 disabled:opacity-60 dark:bg-neutral-100 dark:text-neutral-900 dark:hover:bg-neutral-200"
+                        >
+                            {savingEdit ? 'Re-encrypting & saving...' : 'Save changes'}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setIsEditing(false)}
+                            className="rounded-md border border-neutral-300 px-4 py-2 text-sm hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-800"
+                        >
+                            Cancel
+                        </button>
+                    </div>
+                </form>
+            )}
+
+            {pendingDeleteEntry && (
+                <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/50 p-4">
+                    <div className="w-full max-w-sm space-y-4 rounded-lg bg-white p-6 shadow-xl dark:bg-neutral-900 dark:ring-1 dark:ring-neutral-800">
+                        <h3 className="text-base font-semibold text-red-600 dark:text-red-400">
+                            Delete credential
+                        </h3>
+                        <p className="text-sm text-neutral-600 dark:text-neutral-300">
+                            Delete{' '}
+                            <span className="font-medium">
+                                {pendingDeleteEntry.plaintext.label}
+                            </span>{' '}
+                            permanently? This cannot be undone and will be recorded in the
+                            audit log.
+                        </p>
+                        <div className="flex gap-2">
+                            <button
+                                type="button"
+                                onClick={handleConfirmDelete}
+                                disabled={deleting}
+                                className="flex-1 rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-60"
+                            >
+                                {deleting ? 'Deleting...' : 'Delete permanently'}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setPendingDeleteEntry(null)}
+                                className="flex-1 rounded-md border border-neutral-300 px-4 py-2 text-sm hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-800"
+                            >
+                                Cancel
+                            </button>
+                        </div>
+                    </div>
+                </div>
             )}
 
             {selectedUuids.size > 0 && (

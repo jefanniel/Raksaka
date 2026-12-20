@@ -125,6 +125,47 @@ export async function retrieveEntry(
     return JSON.parse(plaintext) as EntryPlaintext;
 }
 
+export async function updateEntry(
+    accessToken: string,
+    vaultKey: CryptoKey,
+    userId: string,
+    entryId: string,
+    categoryId: string,
+    entry: EntryPlaintext,
+): Promise<string> {
+    // Re-encrypt with a fresh IV while keeping v2 AAD bound to the same
+    // { userId, entryId } (ADR 0015).
+    const encryptedPayload = await encryptEntry(vaultKey, JSON.stringify(entry), {
+        userId,
+        entryId,
+    });
+
+    const response = await fetchWithAuth(`/vault/entries/${entryId}`, accessToken, {
+        method: 'PATCH',
+        body: JSON.stringify({
+            category_id: categoryId,
+            encrypted_payload: encryptedPayload,
+        }),
+    });
+
+    if (!response.ok) {
+        throw new Error(await parseErrorDetail(response));
+    }
+
+    const data = await response.json();
+    return data.id;
+}
+
+export async function deleteEntry(accessToken: string, entryId: string): Promise<void> {
+    const response = await fetchWithAuth(`/vault/entries/${entryId}`, accessToken, {
+        method: 'DELETE',
+    });
+
+    if (!response.ok) {
+        throw new Error(await parseErrorDetail(response));
+    }
+}
+
 export interface QueryResult {
     candidates: EntryCandidate[];
     confidence: MatchConfidence | null;
