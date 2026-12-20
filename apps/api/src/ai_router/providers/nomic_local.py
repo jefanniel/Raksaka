@@ -1,19 +1,22 @@
 """
-Default embedding provider: nomic-embed-text served locally via Ollama.
+Default self-hosted embedding provider: nomic-embed-text served via Ollama.
 
-This is the default per ADR 0006 (self-hosted, keeps prompt/category text off
-third-party infrastructure by default, consistent with ADR 0002's rationale).
-Talks to Ollama's HTTP API (assumed running at OLLAMA_BASE_URL, default
-http://localhost:11434), not an in-process model load, per my setup.
+Uses Ollama's `/api/embed` endpoint and applies nomic-embed-text's required
+task prefixes (`search_document: ` when embedding category labels and
+`search_query: ` when embedding user search prompts) so cosine similarity
+scores remain properly calibrated.
 """
 
 import httpx
 
 from .base import EmbeddingProvider, EmbeddingProviderError
 
-OLLAMA_EMBED_PATH = "/api/embeddings"
+OLLAMA_EMBED_PATH = "/api/embed"
 DEFAULT_MODEL_NAME = "nomic-embed-text"
 DEFAULT_TIMEOUT_SECONDS = 10.0
+
+DOCUMENT_PREFIX = "search_document: "
+QUERY_PREFIX = "search_query: "
 
 
 class NomicLocalProvider(EmbeddingProvider):
@@ -31,7 +34,7 @@ class NomicLocalProvider(EmbeddingProvider):
 
     async def embed(self, text: str) -> list[float]:
         url = f"{self._base_url}{OLLAMA_EMBED_PATH}"
-        payload = {"model": self._model_name, "prompt": text}
+        payload = {"model": self._model_name, "input": text}
 
         try:
             async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
@@ -39,17 +42,29 @@ class NomicLocalProvider(EmbeddingProvider):
                 response.raise_for_status()
                 data = response.json()
         except (httpx.HTTPError, ValueError) as exc:
-            # Covers connection refused, timeout, non-2xx status, and invalid
-            # JSON. All treated the same way: provider unavailable, triggers
-            # the AI_UNAVAILABLE fail-safe upstream (PRD 4.2), never a 500.
             raise EmbeddingProviderError(
                 f"Ollama embedding request failed: {exc}"
             ) from exc
 
-        embedding = data.get("embedding")
-        if not isinstance(embedding, list):
-            raise EmbeddingProviderError(
-                "Ollama response missing a valid 'embedding' field."
-            )
+        embeddings = data.get("embeddings")
+        if (
+            isinstance(embeddings, list)
+            and len(embeddings) > 0
+            and isinstance(embeddings[0], list)
+        ):
+            return self._validate_dimension(embeddings[0])
 
-        return self._validate_dimension(embedding)
+        # Graceful fallback for older Ollama versions returning singular `embedding`.
+        embedding = data.get("embedding")
+        if isinstance(embedding, list):
+            return self._validate_dimension(embedding)
+
+        raise EmbeddingProviderError(
+            "Ollama response missing a valid 'embeddings' field."
+        )
+
+    async def embed_document(self, text: str) -> list[float]:
+        return await self.embed(f"{DOCUMENT_PREFIX}{text}")
+
+    async def embed_query(self, text: str) -> list[float]:
+        return await self.embed(f"{QUERY_PREFIX}{text}")

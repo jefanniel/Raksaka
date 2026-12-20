@@ -1,141 +1,146 @@
 """
-Contextual Router service layer (Pilar 2).
+Contextual Router service layer (Pillar 2, ADR 0006, ADR 0014).
 
-Two distinct embedding call-sites with different data-handling rules:
+Embeddings live once per fixed category row in `categories` (14 rows total)
+rather than being duplicated per vault entry. This keeps entry creation free
+of embedding-provider dependencies and avoids artificial score ties between
+multiple entries sharing a category.
 
-1. index_entry_category(): called on entry creation. Embeds the category
-   LABEL (fixed taxonomy, non-secret, e.g. "Tier 1 Financial App"), never
-   the credential payload itself (backend never sees plaintext). The
-   resulting vector is persisted to vault_vectors. This is the only path
-   that writes to vault_vectors.
-
-2. query_vault(): called on POST /vault/query. Embeds the user's raw search
-   PROMPT. Per PRD 4.5 (zero prompt logging), the prompt string must never
-   be logged, and must be dropped from memory as soon as it has been
-   converted to a vector. This module never calls any logger with the
-   `prompt` variable, and does not persist it anywhere.
-
-Per PRD 4.2 (Availability Fail-Safe): any EmbeddingProviderError from either
-call-site is caught here and translated into ai_unavailable=True, never a
-raw 500. Per PRD 4.4 (HITL): this layer only ever returns {uuid,
-category_label}, never encrypted_payload.
+Privacy rules:
+- Category labels are fixed non-secret taxonomy text.
+- User search prompts are embedded once via `provider.embed_query(prompt)` and
+  never logged, persisted, or referenced again (PRD 4.5).
+- Transient `EmbeddingProviderError` maps to `ai_unavailable=True` (PRD 4.2);
+  `EmbeddingDimensionMismatch` is re-raised as a hard configuration error.
 """
 
+import asyncio
 from uuid import UUID
 
-from .providers import EmbeddingProviderError, get_embedding_provider
+from .providers import (
+    EmbeddingDimensionMismatch,
+    EmbeddingProviderError,
+    get_embedding_provider,
+)
 from .schemas import CandidateEntry, MatchConfidence, QueryResponse
 
-# Thresholds per PRD 4.3. Explicitly flagged as hypotheses, not final:
-# these must be recalibrated against real similarity score histograms from
-# staging data before being treated as production-final (PRD 4.3 note).
+# Initial thresholds per PRD 4.3 (pending staging histogram calibration).
 CONFIDENT_THRESHOLD = 0.85
 AMBIGUOUS_FLOOR = 0.5
-# "Thin gap" between top-1 and top-2 that downgrades an otherwise-confident
-# top score into the ambiguous path. Also a hypothesis pending calibration.
 THIN_GAP_THRESHOLD = 0.05
 
 MAX_CANDIDATES = 3
 
 
-async def index_entry_category(entry_id: UUID, category_label: str, db) -> None:
-    """Embed a category label and upsert the result into vault_vectors.
-
-    Called synchronously as part of the POST /vault/entries flow, per
-    I decided to keep entry creation and indexing atomic (the
-    entry is not considered fully created until it is searchable).
-
-    Raises EmbeddingProviderError if the provider is down. The caller
-    (the vault entries endpoint) decides how to surface this to the client;
-    per the atomic-creation decision, a failure here should fail the whole
-    entry creation rather than silently create an unsearchable entry.
-    """
-    provider = get_embedding_provider()
-    # NOTE: category_label is fixed taxonomy text, not user-authored secret
-    # content, so no special handling is needed here beyond the provider
-    # call itself. Contrast with query_vault() below.
-    embedding = await provider.embed(category_label)
-
-    await db.rpc(
-        "upsert_vault_vector",  # or equivalent insert/update call; adapt to
-        # whatever the actual db access layer looks like in apps/api/src/db.
-        {
-            "p_entry_id": str(entry_id),
-            "p_embedding": embedding,
-            "p_embedding_provider": provider.__class__.__name__,
-        },
-    ).execute()
-
-
-async def query_vault(prompt: str, user_id: UUID, db) -> QueryResponse:
-    """Embed the user's search prompt, run similarity search scoped to
-    user_id, and apply the 3-tier confidence threshold from PRD 4.3.
-
-    `prompt` is a local variable only. It is used exactly once, to call
-    provider.embed(), and is never written to any log, database row, or
-    telemetry call anywhere in this function (PRD 4.5, zero prompt logging).
-    """
+async def ensure_category_embeddings(db) -> None:
+    """Lazily populates embeddings for any `categories` row missing one."""
     provider = get_embedding_provider()
 
-    try:
-        query_embedding = await provider.embed(prompt)
-    except EmbeddingProviderError:
-        # Fail-safe per PRD 4.2: never raise a 500 for a down embedding
-        # provider. The prompt variable goes out of scope here and is not
-        # retained anywhere.
-        return QueryResponse(confidence=MatchConfidence.NO_MATCH, ai_unavailable=True)
-    # `prompt` must not be referenced again below this point.
+    result = await asyncio.to_thread(
+        lambda: db.table("categories")
+        .select("id, label")
+        .is_("embedding", "null")
+        .execute()
+    )
+    rows = result.data or []
+    for row in rows:
+        embedding = await provider.embed_document(row["label"])
+        await asyncio.to_thread(
+            lambda cat_id=row["id"], vec=embedding: db.rpc(
+                "upsert_category_embedding",
+                {
+                    "p_category_id": str(cat_id),
+                    "p_embedding": vec,
+                    "p_embedding_provider": provider.__class__.__name__,
+                },
+            ).execute()
+        )
 
-    result = db.rpc(
-        "match_vault_vectors",
-        {
-            "query_embedding": query_embedding,
-            "match_user_id": str(user_id),
-            "match_count": MAX_CANDIDATES,
-        },
-    ).execute()
 
-    matches = result.data or []
-    return _apply_confidence_threshold(matches)
-
-
-def _apply_confidence_threshold(matches: list[dict]) -> QueryResponse:
-    """Implements the 3-tier logic table from PRD 4.3.
-
-    | Top score      | Behavior                                     |
-    |----------------|----------------------------------------------|
-    | < 0.5          | no_match, empty candidates                   |
-    | 0.5-0.85, or   | ambiguous, up to 3 candidates                |
-    | thin top1/top2 |                                              |
-    | gap            |                                              |
-    | >= 0.85, clear | confident, exactly 1 candidate               |
-    | gap over rank2 |                                              |
-    """
+def _select_categories_by_threshold(
+    matches: list[dict],
+) -> tuple[MatchConfidence, list[dict]]:
+    """Applies the 3-tier threshold logic from PRD 4.3 to unique categories."""
     if not matches:
-        return QueryResponse(confidence=MatchConfidence.NO_MATCH)
+        return MatchConfidence.NO_MATCH, []
 
     top_score = matches[0]["similarity"]
-
     if top_score < AMBIGUOUS_FLOOR:
-        return QueryResponse(confidence=MatchConfidence.NO_MATCH)
+        return MatchConfidence.NO_MATCH, []
 
     gap_is_thin = False
     if len(matches) > 1:
         gap_is_thin = (top_score - matches[1]["similarity"]) < THIN_GAP_THRESHOLD
 
     if top_score >= CONFIDENT_THRESHOLD and not gap_is_thin:
-        top = matches[0]
-        return QueryResponse(
-            confidence=MatchConfidence.CONFIDENT,
-            candidates=[
-                CandidateEntry(uuid=str(top["entry_id"]), category_label=top["category_label"])
-            ],
-        )
+        return MatchConfidence.CONFIDENT, [matches[0]]
 
-    # Either in the 0.5-0.85 band, or >=0.85 but with a thin gap over rank-2:
-    # both are treated as ambiguous per PRD 4.3 ("or gap antar skor tipiz").
+    return MatchConfidence.AMBIGUOUS, matches[:MAX_CANDIDATES]
+
+
+async def query_vault(prompt: str, user_id: UUID, db) -> QueryResponse:
+    """Embeds the search prompt, matches against categories containing the
+    caller's entries, applies confidence thresholds, and returns UUID+label
+    candidates only (never ciphertext, HITL PRD 4.4).
+    """
+    provider = get_embedding_provider()
+
+    try:
+        await ensure_category_embeddings(db)
+        query_embedding = await provider.embed_query(prompt)
+    except EmbeddingDimensionMismatch:
+        # Configuration error must fail loudly rather than look like an outage.
+        raise
+    except EmbeddingProviderError:
+        return QueryResponse(confidence=MatchConfidence.NO_MATCH, ai_unavailable=True)
+    # `prompt` must not be referenced again below this point.
+
+    rpc_result = await asyncio.to_thread(
+        lambda: db.rpc(
+            "match_user_categories",
+            {
+                "query_embedding": query_embedding,
+                "match_user_id": str(user_id),
+                "match_count": MAX_CANDIDATES,
+            },
+        ).execute()
+    )
+    category_matches = rpc_result.data or []
+    confidence, selected_categories = _select_categories_by_threshold(category_matches)
+    if confidence == MatchConfidence.NO_MATCH or not selected_categories:
+        return QueryResponse(confidence=MatchConfidence.NO_MATCH)
+
+    category_rank = {
+        str(cat["category_id"]): idx for idx, cat in enumerate(selected_categories)
+    }
+    category_ids = list(category_rank.keys())
+
+    entries_result = await asyncio.to_thread(
+        lambda: db.table("vault_entries")
+        .select("id, category_id, categories(label)")
+        .eq("user_id", str(user_id))
+        .in_("category_id", category_ids)
+        .execute()
+    )
+    entry_rows = entries_result.data or []
+    if not entry_rows:
+        return QueryResponse(confidence=MatchConfidence.NO_MATCH)
+
+    entry_rows.sort(
+        key=lambda row: category_rank.get(str(row["category_id"]), len(category_rank))
+    )
+
     candidates = [
-        CandidateEntry(uuid=str(m["entry_id"]), category_label=m["category_label"])
-        for m in matches[:MAX_CANDIDATES]
+        CandidateEntry(
+            uuid=str(row["id"]),
+            category_label=row["categories"]["label"],
+        )
+        for row in entry_rows[:MAX_CANDIDATES]
     ]
-    return QueryResponse(confidence=MatchConfidence.AMBIGUOUS, candidates=candidates)
+
+    # If the matched category was confident but the user owns multiple entries
+    # in that category, downgrade to AMBIGUOUS so the HITL UI asks them to pick.
+    if confidence == MatchConfidence.CONFIDENT and len(entry_rows) > 1:
+        confidence = MatchConfidence.AMBIGUOUS
+
+    return QueryResponse(confidence=confidence, candidates=candidates)
