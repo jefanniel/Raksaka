@@ -129,17 +129,19 @@ If the upload fails partway through (network drop, expired token), there is **no
 
 ## 6. Database Schema (Final)
 
+> **Sync note (ADR 0005, 0006, 0012–0015):** The original draft table below has been updated to reflect accepted ADRs: `profiles.auth_hash_hashed` was dropped (delegated to GoTrue), `vault_keys.user_vector_salt` was rejected (ADR 0003), `vault_vectors` was replaced by `VECTOR(768)` embeddings on `categories` (ADR 0006, ADR 0014), and direct PostgREST access for `anon`/`authenticated` is revoked (ADR 0013).
+
 | Table | Key Columns | Notes |
 |---|---|---|
-| `profiles` | `id`, `email`, `kdf_salt`, `auth_hash_hashed`, `kdf_params` | `auth_hash_hashed` is the bcrypt result of the client's Auth Hash |
-| `vault_keys` | `user_id` (PK/FK), `wrapped_vault_key`, `key_version`, `rotated_at`, `user_vector_salt` | Envelope key material |
-| `categories` | `id`, `label` | Fixed taxonomy. Users only select, they cannot write freeform values |
-| `vault_entries` | `id`, `user_id`, `category_id`, `encrypted_payload` (single blob), `created_at` | No separate IV column |
-| `vault_vectors` | `entry_id` (PK/FK), `embedding VECTOR(1536)`, RLS enforced | See section 8 on residual risk |
-| `export_nonces` | `nonce` (PK), `user_id`, `entry_ids` (jsonb), `expires_at`, `used` | Anti replay for export sessions |
-| `access_audit_log` | `log_id`, `user_id`, `entry_id`, `action`, `created_at` | Never stores prompt text or searchable content |
+| `profiles` | `id`, `email`, `kdf_salt`, `kdf_params` | Auth Hash bcrypt lives in Supabase `auth.users` (ADR 0005) |
+| `vault_keys` | `user_id` (PK/FK), `wrapped_vault_key`, `key_version`, `rotated_at` | Envelope key material (v2 AAD per ADR 0015) |
+| `categories` | `id`, `label`, `description`, `embedding VECTOR(768)` | Fixed taxonomy + category-level embeddings (ADR 0006, ADR 0014) |
+| `vault_entries` | `id`, `user_id`, `category_id`, `encrypted_payload` (single blob), `created_at`, `updated_at` | No separate IV column; v2 AAD binds `user_id` + `entry_id` (ADR 0015) |
+| `login_throttle` | `email` (PK), `failed_count`, `last_attempt_at` | Progressive login delay throttling (ADR 0012) |
+| `export_nonces` | `nonce` (PK), `user_id`, `entry_ids` (jsonb), `expires_at`, `used` | Anti replay for export sessions (ADR 0008) |
+| `access_audit_log` | `log_id`, `user_id`, `entry_id`, `action`, `export_nonce`, `created_at` | Uppercase `CHECK` enum (`RETRIEVE`, `EXPORT`, `ROTATE_PASSWORD`) |
 
-RLS: a user can only read rows where `user_id` matches their authenticated session. `vault_vectors` is only accessed through the backend/service role, never through a direct client query.
+Access control: RLS is enabled on all tables with direct `anon`/`authenticated` privileges revoked (ADR 0013). All access goes through FastAPI (`service_role` + explicit `user_id` predicates and `SECURITY DEFINER` RPCs).
 
 ---
 
@@ -147,13 +149,20 @@ RLS: a user can only read rows where `user_id` matches their authenticated sessi
 
 | Endpoint | Function | Security Notes |
 |---|---|---|
-| `POST /auth/register` | Registration, stores `kdf_salt` and `auth_hash_hashed` | - |
-| `GET /auth/salt` | Fetches the salt for multi device login | Timing safe, identical dummy hash cost |
-| `POST /auth/login` | Verifies Auth Hash, issues a session token | Rate limited, exponential backoff |
-| `POST /vault/query` | Input `{prompt}`, returns `{uuid, category_label}` **only** | Never returns ciphertext, preserving HITL at the API level |
-| `POST /vault/retrieve/{uuid}` | Exchanges a UUID (after user confirmation) for `encrypted_payload` | Must be logged to `access_audit_log` |
-| `POST /export/request-nonce` | Generates a nonce for an export session | Anti replay, short expiry |
-| `POST /health` | Checks Supabase and pgvector connectivity | Returns `AI_UNAVAILABLE` if the vector store is down |
+| `POST /auth/register` | Registration, stores `kdf_salt`, `kdf_params`, `wrapped_vault_key` | Enforces KDF minimum floors; per-IP rate limited |
+| `POST /auth/salt` | Fetches the salt + `kdf_params` for multi device login | Returns HTTP 200 with deterministic HMAC fake salt for unknown emails (ADR 0012) |
+| `POST /auth/login` | Verifies Auth Hash, issues session tokens | Progressive delay + per-IP rate limited (ADR 0012) |
+| `POST /auth/refresh` | Refreshes Supabase access/refresh token pair | Per-IP rate limited |
+| `POST /auth/rotate-password` | Verifies current Auth Hash, rotates salt + wrapped key + password | Atomic envelope RPC + global sign-out |
+| `GET /categories` | Lists fixed taxonomy categories | Auth required |
+| `GET /vault/keys` | Fetches caller's `wrapped_vault_key` | Auth required, scoped by `user_id` |
+| `POST /vault/entries` | Creates encrypted entry (accepts client-generated UUID for v2 AAD) | No embedding provider dependency (ADR 0014) |
+| `GET /vault/entries` | Manual browse fallback (lists all owned entries unranked) | Independent of AI availability (ADR 0007) |
+| `POST /vault/query` | Input `{prompt}`, returns `{candidates, confidence, ai_unavailable}` | Never returns ciphertext, preserving HITL at the API level (ADR 0004) |
+| `GET /vault/retrieve/{uuid}` | Exchanges a UUID (after user confirmation) for `encrypted_payload` | Atomically logs `RETRIEVE` to `access_audit_log` |
+| `POST /export/request-nonce` | Generates a 2-minute single-use nonce for an export batch | Validates ownership of all `entry_ids` (ADR 0008) |
+| `POST /export/retrieve-batch` | Atomically claims nonce and returns batch ciphertexts | Writes `EXPORT` audit rows atomically (ADR 0008) |
+| `GET /health` | Checks Supabase and embedding provider connectivity | Returns `status: "ok" \| "degraded"`, `db_ok`, `ai_unavailable` |
 
 ---
 
