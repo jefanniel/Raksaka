@@ -1,28 +1,32 @@
 """
 Raksaka API entry point.
 
-Phase 1 goal: the project must run and expose a health check. No business
-logic lives here yet, see docs/prd/Raksaka.md for the full
-architecture and docs/adr/ for why things are structured this way.
+Zero-knowledge credential vault engine. Backend stores ciphertext only;
+see docs/prd/Raksaka.md and docs/adr/ for architectural decisions.
 """
 
+import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.auth.routes import router as auth_router
 from src.categories.routes import router as categories_router
 from src.core.config import get_settings
+from src.core.supabase_client import get_service_role_client
+from src.export.routes import router as export_router
 from src.vault.routes import router as vault_router
+
+settings = get_settings()
 
 app = FastAPI(
     title="Raksaka",
     description="Zero-knowledge credential vault engine. Backend stores ciphertext only.",
-    version="0.1.0",
+    version="0.2.0",
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -31,19 +35,43 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(vault_router)
 app.include_router(categories_router)
+app.include_router(export_router)
+
+
+def _check_database() -> bool:
+    try:
+        client = get_service_role_client()
+        client.table("categories").select("id").limit(1).execute()
+        return True
+    except Exception:
+        return False
+
+
+def _check_ai_provider() -> bool:
+    cfg = get_settings()
+    if cfg.embedding_provider == "nomic-local":
+        try:
+            url = f"{cfg.ollama_base_url.rstrip('/')}/api/tags"
+            response = httpx.get(url, timeout=2.0)
+            return response.status_code < 500
+        except Exception:
+            return False
+    return bool(
+        cfg.embedding_api_base_url
+        and cfg.embedding_api_key
+        and cfg.embedding_api_model_name
+    )
 
 
 @app.get("/health")
 def health_check() -> dict:
-    """
-    Liveness/readiness probe.
-
-    Phase 1: just confirms the API process is up and settings load correctly.
-    Phase 2 will extend this to also check Supabase/pgvector connectivity and
-    return AI_UNAVAILABLE per the fail-safe design in the PRD, section 4.2.
-    """
-    settings = get_settings()
+    """Readiness probe reporting database and embedding-provider status."""
+    cfg = get_settings()
+    db_ok = _check_database()
+    ai_ok = _check_ai_provider()
     return {
-        "status": "ok",
-        "environment": settings.environment,
+        "status": "ok" if db_ok and ai_ok else "degraded",
+        "environment": cfg.environment,
+        "db_ok": db_ok,
+        "ai_unavailable": not ai_ok,
     }

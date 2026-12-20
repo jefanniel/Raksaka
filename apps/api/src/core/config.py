@@ -1,41 +1,53 @@
 """
 Application settings, loaded from environment variables.
 
-Kept deliberately thin for Phase 1. Do not put any secret values directly in
-this repo, this file only defines what variables are expected, not their
-values.
+Do not put secret values directly in this repo; this file only defines the
+expected variables and safe defaults.
 """
 
 from functools import lru_cache
 
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DEV_SALT_HMAC_SECRET = "raksaka-dev-only-salt-hmac-secret-do-not-use-in-prod"
 
 
 class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_prefix="RAKSAKA_")
+
     environment: str = "development"
 
-    # Supabase connection. In Phase 1 this is only used by /health and by the
-    # auth module. Never put the service_role key in client-reachable code.
+    # Supabase connection. Never expose the service_role key to client code.
     supabase_url: str = ""
     supabase_service_role_key: str = ""
     supabase_anon_key: str = ""
 
-    # Embedding provider (Pilar 2 / Contextual Router). Default is
-    # self-hosted nomic-embed-text via Ollama, per ADR 0006.
+    # Secret used to compute deterministic fake salts for unknown emails on
+    # POST /auth/salt (ADR 0012). Required outside development.
+    salt_hmac_secret: str = ""
+
+    # Allowed browser origins for CORS.
+    cors_origins: list[str] = ["http://localhost:3000"]
+
+    # Embedding provider (Pillar 2 / Contextual Router). Default is
+    # self-hosted nomic-embed-text via Ollama (ADR 0006).
     embedding_provider: str = "nomic-local"  # "nomic-local" or "api"
     ollama_base_url: str = "http://localhost:11434"
     ollama_model_name: str = "nomic-embed-text"
 
-    # Only required if embedding_provider = "api". Left blank by default;
-    # get_embedding_provider() raises a clear startup error if "api" is
-    # selected without these set.
+    # Only required if embedding_provider = "api".
     embedding_api_base_url: str = ""
     embedding_api_key: str = ""
     embedding_api_model_name: str = ""
 
-    class Config:
-        env_file = ".env"
-        env_prefix = "RAKSAKA_"
+    def get_salt_hmac_secret(self) -> bytes:
+        if self.salt_hmac_secret:
+            return self.salt_hmac_secret.encode("utf-8")
+        if self.environment.lower() == "development":
+            return _DEV_SALT_HMAC_SECRET.encode("utf-8")
+        raise RuntimeError(
+            "RAKSAKA_SALT_HMAC_SECRET must be set outside development."
+        )
 
 
 @lru_cache
