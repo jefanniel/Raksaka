@@ -6,6 +6,9 @@ from src.core.auth_dependency import CurrentUser, get_current_user
 from src.vault.schemas import (
     VaultEntryCreateRequest,
     VaultEntryCreateResponse,
+    VaultEntryDeleteResponse,
+    VaultEntryUpdateRequest,
+    VaultEntryUpdateResponse,
     VaultKeyResponse,
     VaultQueryRequest,
     VaultQueryResponse,
@@ -13,10 +16,12 @@ from src.vault.schemas import (
 )
 from src.vault.service import (
     create_entry,
+    delete_entry,
     get_vault_key,
     list_entries,
     retrieve_entry,
     semantic_query,
+    update_entry,
 )
 
 router = APIRouter(prefix="/vault", tags=["vault"])
@@ -54,6 +59,23 @@ def retrieve_vault_entry(
     user: CurrentUser = Depends(get_current_user),
 ) -> VaultRetrieveResponse:
     return retrieve_entry(user, entry_id)
+
+
+@router.patch("/entries/{entry_id}", response_model=VaultEntryUpdateResponse)
+def update_vault_entry(
+    entry_id: UUID,
+    payload: VaultEntryUpdateRequest,
+    user: CurrentUser = Depends(get_current_user),
+) -> VaultEntryUpdateResponse:
+    return update_entry(user, entry_id, payload)
+
+
+@router.delete("/entries/{entry_id}", response_model=VaultEntryDeleteResponse)
+def delete_vault_entry(
+    entry_id: UUID,
+    user: CurrentUser = Depends(get_current_user),
+) -> VaultEntryDeleteResponse:
+    return delete_entry(user, entry_id)
 
 
 @router.get("/keys", response_model=VaultKeyResponse)

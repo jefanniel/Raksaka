@@ -11,8 +11,18 @@ from fastapi import HTTPException
 
 from src.ai_router.schemas import CandidateEntry, MatchConfidence
 from src.ai_router.schemas import QueryResponse as AIQueryResponse
-from src.vault.schemas import VaultEntryCreateRequest, VaultQueryRequest
-from src.vault.service import create_entry, retrieve_entry, semantic_query
+from src.vault.schemas import (
+    VaultEntryCreateRequest,
+    VaultEntryUpdateRequest,
+    VaultQueryRequest,
+)
+from src.vault.service import (
+    create_entry,
+    delete_entry,
+    retrieve_entry,
+    semantic_query,
+    update_entry,
+)
 
 
 def make_user(user_id="00000000-0000-0000-0000-000000000001"):
@@ -188,3 +198,117 @@ class TestSemanticQuery:
         assert response.ai_unavailable is True
         assert response.confidence == MatchConfidence.NO_MATCH
         assert response.candidates == []
+
+
+class TestUpdateEntry:
+    def test_success_validates_category_and_calls_audited_rpc(self, monkeypatch):
+        user = make_user()
+        entry_id = uuid4()
+        category_id = uuid4()
+        payload = VaultEntryUpdateRequest(
+            category_id=category_id,
+            encrypted_payload="new-ciphertext-blob",
+        )
+
+        categories_tbl = MagicMock()
+        categories_tbl.select.return_value.eq.return_value.maybe_single.return_value.execute.return_value = _resp(
+            {"id": str(category_id)}
+        )
+        fake_service_client = MagicMock()
+        fake_service_client.table.return_value = categories_tbl
+        fake_service_client.rpc.return_value.execute.return_value = _resp([{"id": str(entry_id)}])
+        monkeypatch.setattr(
+            "src.vault.service.get_service_role_client", lambda: fake_service_client
+        )
+
+        result = update_entry(user, entry_id, payload)
+
+        assert result.id == str(entry_id)
+        fake_service_client.rpc.assert_called_once_with(
+            "update_vault_entry_audited",
+            {
+                "p_user_id": user.id,
+                "p_entry_id": str(entry_id),
+                "p_category_id": str(category_id),
+                "p_encrypted_payload": "new-ciphertext-blob",
+            },
+        )
+
+    def test_invalid_category_raises_400_without_calling_rpc(self, monkeypatch):
+        user = make_user()
+        payload = VaultEntryUpdateRequest(
+            category_id=uuid4(),
+            encrypted_payload="new-ciphertext-blob",
+        )
+
+        categories_tbl = MagicMock()
+        categories_tbl.select.return_value.eq.return_value.maybe_single.return_value.execute.return_value = _resp(
+            None
+        )
+        fake_service_client = MagicMock()
+        fake_service_client.table.return_value = categories_tbl
+        monkeypatch.setattr(
+            "src.vault.service.get_service_role_client", lambda: fake_service_client
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            update_entry(user, uuid4(), payload)
+
+        assert exc_info.value.status_code == 400
+        fake_service_client.rpc.assert_not_called()
+
+    def test_missing_entry_raises_404(self, monkeypatch):
+        user = make_user()
+        category_id = uuid4()
+        payload = VaultEntryUpdateRequest(
+            category_id=category_id,
+            encrypted_payload="new-ciphertext-blob",
+        )
+
+        categories_tbl = MagicMock()
+        categories_tbl.select.return_value.eq.return_value.maybe_single.return_value.execute.return_value = _resp(
+            {"id": str(category_id)}
+        )
+        fake_service_client = MagicMock()
+        fake_service_client.table.return_value = categories_tbl
+        fake_service_client.rpc.return_value.execute.return_value = _resp([])
+        monkeypatch.setattr(
+            "src.vault.service.get_service_role_client", lambda: fake_service_client
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            update_entry(user, uuid4(), payload)
+
+        assert exc_info.value.status_code == 404
+
+
+class TestDeleteEntry:
+    def test_success_calls_audited_delete_rpc(self, monkeypatch):
+        user = make_user()
+        entry_id = uuid4()
+        fake_service_client = MagicMock()
+        fake_service_client.rpc.return_value.execute.return_value = _resp(True)
+        monkeypatch.setattr(
+            "src.vault.service.get_service_role_client", lambda: fake_service_client
+        )
+
+        result = delete_entry(user, entry_id)
+
+        assert result.deleted is True
+        fake_service_client.rpc.assert_called_once_with(
+            "delete_vault_entry_audited",
+            {"p_user_id": user.id, "p_entry_id": str(entry_id)},
+        )
+
+    def test_missing_entry_raises_404(self, monkeypatch):
+        user = make_user()
+        fake_service_client = MagicMock()
+        fake_service_client.rpc.return_value.execute.return_value = _resp(False)
+        monkeypatch.setattr(
+            "src.vault.service.get_service_role_client", lambda: fake_service_client
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            delete_entry(user, uuid4())
+
+        assert exc_info.value.status_code == 404

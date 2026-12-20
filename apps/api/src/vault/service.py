@@ -8,6 +8,9 @@ from src.core.supabase_client import get_service_role_client
 from src.vault.schemas import (
     VaultEntryCreateRequest,
     VaultEntryCreateResponse,
+    VaultEntryDeleteResponse,
+    VaultEntryUpdateRequest,
+    VaultEntryUpdateResponse,
     VaultKeyResponse,
     VaultQueryCandidate,
     VaultQueryRequest,
@@ -131,6 +134,65 @@ def retrieve_entry(user: CurrentUser, entry_id: UUID) -> VaultRetrieveResponse:
         uuid=str(row["id"]),
         encrypted_payload=row["encrypted_payload"],
     )
+
+
+def update_entry(
+    user: CurrentUser,
+    entry_id: UUID,
+    payload: VaultEntryUpdateRequest,
+) -> VaultEntryUpdateResponse:
+    """Validates category_id and atomically updates an owned entry with an UPDATE audit row."""
+    service_client = get_service_role_client()
+
+    category_check = (
+        service_client.table("categories")
+        .select("id")
+        .eq("id", str(payload.category_id))
+        .maybe_single()
+        .execute()
+    )
+    if category_check is None or category_check.data is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid category_id.",
+        )
+
+    result = service_client.rpc(
+        "update_vault_entry_audited",
+        {
+            "p_user_id": user.id,
+            "p_entry_id": str(entry_id),
+            "p_category_id": str(payload.category_id),
+            "p_encrypted_payload": payload.encrypted_payload,
+        },
+    ).execute()
+
+    rows = result.data or []
+    if not rows:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Entry not found.",
+        )
+
+    return VaultEntryUpdateResponse(id=str(rows[0]["id"]))
+
+
+def delete_entry(user: CurrentUser, entry_id: UUID) -> VaultEntryDeleteResponse:
+    """Atomically logs a DELETE audit row and deletes an owned entry."""
+    service_client = get_service_role_client()
+
+    result = service_client.rpc(
+        "delete_vault_entry_audited",
+        {"p_user_id": user.id, "p_entry_id": str(entry_id)},
+    ).execute()
+
+    if not result.data:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Entry not found.",
+        )
+
+    return VaultEntryDeleteResponse(deleted=True)
 
 
 def get_vault_key(user: CurrentUser) -> VaultKeyResponse:

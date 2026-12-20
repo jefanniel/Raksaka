@@ -27,6 +27,26 @@ class VaultEntryCreateResponse(BaseModel):
     id: str
 
 
+class VaultEntryUpdateRequest(BaseModel):
+    category_id: UUID = Field(
+        ...,
+        description="UUID of a row in the fixed categories table",
+    )
+    encrypted_payload: str = Field(
+        ...,
+        min_length=1,
+        description="Re-encrypted base64 ciphertext blob using fresh IV and v2 AAD (PRD 3.3, ADR 0015)",
+    )
+
+
+class VaultEntryUpdateResponse(BaseModel):
+    id: str
+
+
+class VaultEntryDeleteResponse(BaseModel):
+    deleted: bool = True
+
+
 class VaultQueryCandidate(BaseModel):
     uuid: str
     category_label: str

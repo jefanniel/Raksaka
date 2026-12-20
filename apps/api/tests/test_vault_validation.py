@@ -48,3 +48,43 @@ def test_retrieve_entry_rejects_invalid_uuid_path_param():
         assert response.status_code == 422
     finally:
         app.dependency_overrides.clear()
+
+
+def test_update_entry_requires_authorization_header():
+    response = client.patch(
+        "/vault/entries/00000000-0000-0000-0000-000000000000",
+        json={
+            "category_id": "00000000-0000-0000-0000-000000000000",
+            "encrypted_payload": "abc",
+        },
+    )
+    assert response.status_code == 401
+
+
+def test_delete_entry_requires_authorization_header():
+    response = client.delete("/vault/entries/00000000-0000-0000-0000-000000000000")
+    assert response.status_code == 401
+
+
+def test_update_and_delete_reject_invalid_uuid_path_param():
+    from src.core.auth_dependency import CurrentUser, get_current_user
+
+    app.dependency_overrides[get_current_user] = lambda: CurrentUser(
+        id="00000000-0000-0000-0000-000000000001",
+        email="user@example.com",
+        access_token="tok",
+    )
+    try:
+        patch_resp = client.patch(
+            "/vault/entries/not-a-valid-uuid",
+            json={
+                "category_id": "00000000-0000-0000-0000-000000000000",
+                "encrypted_payload": "abc",
+            },
+        )
+        assert patch_resp.status_code == 422
+
+        del_resp = client.delete("/vault/entries/not-a-valid-uuid")
+        assert del_resp.status_code == 422
+    finally:
+        app.dependency_overrides.clear()
