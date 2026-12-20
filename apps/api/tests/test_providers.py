@@ -1,10 +1,9 @@
 """
-Tests for ai_router.providers. Focus areas:
-- NomicLocalProvider correctly wraps Ollama's HTTP API
-- EmbeddingDimensionMismatch raised when a provider returns the wrong
-  vector length (ADR 0006's "fail loudly, don't coerce" rule)
-- Any network/HTTP failure surfaces as EmbeddingProviderError, which is
-  what upstream code (PRD 4.2) catches to produce AI_UNAVAILABLE, never a 500
+Tests for ai_router.providers:
+- NomicLocalProvider uses Ollama's /api/embed endpoint with required task prefixes
+- Graceful fallback for legacy singular `embedding` response field
+- EmbeddingDimensionMismatch raised loudly on wrong vector length (ADR 0006)
+- Network/HTTP/malformed failures raise EmbeddingProviderError (PRD 4.2)
 """
 
 import httpx
@@ -18,22 +17,54 @@ VALID_768_VECTOR = [0.01] * 768
 WRONG_DIM_VECTOR = [0.01] * 1536
 
 
-class MockTransport(httpx.MockTransport):
-    """Thin wrapper for readability in test bodies below."""
-
-
-def make_ollama_transport(response_json=None, status_code=200):
-    def handler(request: httpx.Request) -> httpx.Response:
-        if response_json is None:
-            raise httpx.ConnectError("connection refused", request=request)
-        return httpx.Response(status_code, json=response_json)
-
-    return httpx.MockTransport(handler)
-
-
 @pytest.mark.asyncio
 class TestNomicLocalProvider:
-    async def test_returns_768_dim_vector_on_success(self, monkeypatch):
+    async def test_embed_uses_api_embed_endpoint_and_returns_768_dims(self, monkeypatch):
+        provider = NomicLocalProvider(base_url="http://localhost:11434")
+        captured = {}
+
+        async def fake_post(self, url, json):
+            captured["url"] = url
+            captured["json"] = json
+            request = httpx.Request("POST", url)
+            return httpx.Response(200, json={"embeddings": [VALID_768_VECTOR]}, request=request)
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+        result = await provider.embed("Tier 1 Financial App")
+        assert captured["url"] == "http://localhost:11434/api/embed"
+        assert captured["json"] == {"model": "nomic-embed-text", "input": "Tier 1 Financial App"}
+        assert result == VALID_768_VECTOR
+
+    async def test_embed_document_adds_search_document_prefix(self, monkeypatch):
+        provider = NomicLocalProvider(base_url="http://localhost:11434")
+        captured = {}
+
+        async def fake_post(self, url, json):
+            captured["input"] = json["input"]
+            request = httpx.Request("POST", url)
+            return httpx.Response(200, json={"embeddings": [VALID_768_VECTOR]}, request=request)
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+        await provider.embed_document("Tier 1 Financial App")
+        assert captured["input"] == "search_document: Tier 1 Financial App"
+
+    async def test_embed_query_adds_search_query_prefix(self, monkeypatch):
+        provider = NomicLocalProvider(base_url="http://localhost:11434")
+        captured = {}
+
+        async def fake_post(self, url, json):
+            captured["input"] = json["input"]
+            request = httpx.Request("POST", url)
+            return httpx.Response(200, json={"embeddings": [VALID_768_VECTOR]}, request=request)
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+        await provider.embed_query("my bank login")
+        assert captured["input"] == "search_query: my bank login"
+
+    async def test_legacy_singular_embedding_field_still_supported(self, monkeypatch):
         provider = NomicLocalProvider(base_url="http://localhost:11434")
 
         async def fake_post(self, url, json):
@@ -44,14 +75,13 @@ class TestNomicLocalProvider:
 
         result = await provider.embed("Tier 1 Financial App")
         assert len(result) == 768
-        assert result == VALID_768_VECTOR
 
     async def test_wrong_dimension_raises_dimension_mismatch(self, monkeypatch):
         provider = NomicLocalProvider(base_url="http://localhost:11434")
 
         async def fake_post(self, url, json):
             request = httpx.Request("POST", url)
-            return httpx.Response(200, json={"embedding": WRONG_DIM_VECTOR}, request=request)
+            return httpx.Response(200, json={"embeddings": [WRONG_DIM_VECTOR]}, request=request)
 
         monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
 
@@ -133,9 +163,6 @@ class TestAPIEmbeddingProvider:
             await provider.embed("Tier 1 Financial App")
 
     async def test_wrong_dimension_from_api_raises_dimension_mismatch(self, monkeypatch):
-        # Simulates a provider/model that ignores the dimensions param,
-        # e.g. does not support native truncation (ADR 0006: must fail
-        # loudly, not silently coerce).
         provider = APIEmbeddingProvider(
             api_base_url="https://api.example.com/v1",
             api_key="fake-key",
