@@ -139,7 +139,7 @@ If the upload fails partway through (network drop, expired token), there is **no
 | `vault_entries` | `id`, `user_id`, `category_id`, `encrypted_payload` (single blob), `created_at`, `updated_at` | No separate IV column; v2 AAD binds `user_id` + `entry_id` (ADR 0015) |
 | `login_throttle` | `email` (PK), `failed_count`, `last_attempt_at` | Progressive login delay throttling (ADR 0012) |
 | `export_nonces` | `nonce` (PK), `user_id`, `entry_ids` (jsonb), `expires_at`, `used` | Anti replay for export sessions (ADR 0008) |
-| `access_audit_log` | `log_id`, `user_id`, `entry_id`, `action`, `export_nonce`, `created_at` | Uppercase `CHECK` enum (`RETRIEVE`, `EXPORT`, `ROTATE_PASSWORD`) |
+| `access_audit_log` | `log_id`, `user_id`, `entry_id`, `action`, `export_nonce`, `created_at` | Uppercase `CHECK` enum (`RETRIEVE`, `EXPORT`, `ROTATE_PASSWORD`, `UPDATE`, `DELETE`) |
 
 Access control: RLS is enabled on all tables with direct `anon`/`authenticated` privileges revoked (ADR 0013). All access goes through FastAPI (`service_role` + explicit `user_id` predicates and `SECURITY DEFINER` RPCs).
 
@@ -160,6 +160,8 @@ Access control: RLS is enabled on all tables with direct `anon`/`authenticated` 
 | `GET /vault/entries` | Manual browse fallback (lists all owned entries unranked) | Independent of AI availability (ADR 0007) |
 | `POST /vault/query` | Input `{prompt}`, returns `{candidates, confidence, ai_unavailable}` | Never returns ciphertext, preserving HITL at the API level (ADR 0004) |
 | `GET /vault/retrieve/{uuid}` | Exchanges a UUID (after user confirmation) for `encrypted_payload` | Atomically logs `RETRIEVE` to `access_audit_log` |
+| `PATCH /vault/entries/{uuid}` | Updates an entry's category and re-encrypted payload | Atomically logs `UPDATE` to `access_audit_log` |
+| `DELETE /vault/entries/{uuid}` | Deletes an owned entry permanently | Atomically logs `DELETE` to `access_audit_log` before deletion |
 | `POST /export/request-nonce` | Generates a 2-minute single-use nonce for an export batch | Validates ownership of all `entry_ids` (ADR 0008) |
 | `POST /export/retrieve-batch` | Atomically claims nonce and returns batch ciphertexts | Writes `EXPORT` audit rows atomically (ADR 0008) |
 | `GET /health` | Checks Supabase and embedding provider connectivity | Returns `status: "ok" \| "degraded"`, `db_ok`, `ai_unavailable` |

@@ -59,6 +59,6 @@ pytest -v
 - `src/core`: config, auth dependency, per-IP rate limiter, Supabase client factory
 - `src/auth`: `/auth/register`, `/auth/salt`, `/auth/login`, `/auth/refresh`, `/auth/rotate-password`
 - `src/categories`: `/categories` (fixed taxonomy)
-- `src/vault`: `/vault/entries` (POST/GET), `/vault/query`, `/vault/retrieve/{entry_id}`, `/vault/keys`
+- `src/vault`: `/vault/entries` (POST/GET), `/vault/entries/{entry_id}` (PATCH/DELETE), `/vault/query`, `/vault/retrieve/{entry_id}`, `/vault/keys`
 - `src/ai_router`: pluggable embedding providers and category-level similarity routing
 - `src/export`: `/export/request-nonce`, `/export/retrieve-batch`
