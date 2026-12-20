@@ -1,30 +1,64 @@
+from uuid import UUID
+
 from fastapi import HTTPException, status
 
-from src.core.auth_dependency import CurrentUser, get_user_scoped_client
+from src.ai_router.service import query_vault as run_semantic_search
+from src.core.auth_dependency import CurrentUser
+from src.core.supabase_client import get_service_role_client
 from src.vault.schemas import (
     VaultEntryCreateRequest,
     VaultEntryCreateResponse,
     VaultKeyResponse,
     VaultQueryCandidate,
+    VaultQueryRequest,
     VaultQueryResponse,
     VaultRetrieveResponse,
 )
 
 
-def create_entry(user: CurrentUser, payload: VaultEntryCreateRequest) -> VaultEntryCreateResponse:
-    client = get_user_scoped_client(user)
+def create_entry(
+    user: CurrentUser,
+    payload: VaultEntryCreateRequest,
+) -> VaultEntryCreateResponse:
+    """Creates a vault entry without any embedding-provider dependency (ADR 0014).
 
-    result = (
-        client.table("vault_entries")
-        .insert(
-            {
-                "user_id": user.id,
-                "category_id": payload.category_id,
-                "encrypted_payload": payload.encrypted_payload,
-            }
-        )
+    Uses service_role with explicit user_id scoping per ADR 0013.
+    """
+    service_client = get_service_role_client()
+
+    category_check = (
+        service_client.table("categories")
+        .select("id")
+        .eq("id", str(payload.category_id))
+        .maybe_single()
         .execute()
     )
+    if category_check is None or category_check.data is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid category_id.",
+        )
+
+    row_to_insert: dict[str, str] = {
+        "user_id": user.id,
+        "category_id": str(payload.category_id),
+        "encrypted_payload": payload.encrypted_payload,
+    }
+    if payload.id is not None:
+        row_to_insert["id"] = str(payload.id)
+
+    try:
+        result = service_client.table("vault_entries").insert(row_to_insert).execute()
+    except Exception as exc:
+        if "duplicate key" in str(exc).lower() or "23505" in str(exc):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An entry with this ID already exists.",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not create entry.",
+        ) from exc
 
     if not result.data:
         raise HTTPException(
@@ -32,67 +66,79 @@ def create_entry(user: CurrentUser, payload: VaultEntryCreateRequest) -> VaultEn
             detail="Could not create entry, check that category_id is valid.",
         )
 
-    return VaultEntryCreateResponse(id=result.data[0]["id"])
+    return VaultEntryCreateResponse(id=str(result.data[0]["id"]))
 
 
 def list_entries(user: CurrentUser) -> VaultQueryResponse:
-    client = get_user_scoped_client(user)
+    """Manual browse: lists all of the user's entries unranked (ADR 0007)."""
+    service_client = get_service_role_client()
 
     result = (
-        client.table("vault_entries")
+        service_client.table("vault_entries")
         .select("id, categories(label)")
+        .eq("user_id", user.id)
         .execute()
     )
 
     candidates = [
-        VaultQueryCandidate(uuid=row["id"], category_label=row["categories"]["label"])
-        for row in result.data
+        VaultQueryCandidate(
+            uuid=str(row["id"]),
+            category_label=row["categories"]["label"],
+        )
+        for row in (result.data or [])
     ]
-    return VaultQueryResponse(candidates=candidates, ai_unavailable=True)
+    return VaultQueryResponse(candidates=candidates, confidence=None, ai_unavailable=False)
 
 
-def retrieve_entry(user: CurrentUser, entry_id: str) -> VaultRetrieveResponse:
-    client = get_user_scoped_client(user)
+async def semantic_query(
+    user: CurrentUser,
+    payload: VaultQueryRequest,
+) -> VaultQueryResponse:
+    """Pillar 2 semantic search over user-populated categories (ADR 0014)."""
+    service_client = get_service_role_client()
 
-    result = (
-        client.table("vault_entries")
-        .select("id, encrypted_payload")
-        .eq("id", entry_id)
-        .maybe_single()
-        .execute()
+    result = await run_semantic_search(payload.prompt, UUID(user.id), service_client)
+
+    candidates = [
+        VaultQueryCandidate(uuid=c.uuid, category_label=c.category_label)
+        for c in result.candidates
+    ]
+    return VaultQueryResponse(
+        candidates=candidates,
+        confidence=result.confidence,
+        ai_unavailable=result.ai_unavailable,
     )
 
-    if result is None or result.data is None:
+
+def retrieve_entry(user: CurrentUser, entry_id: UUID) -> VaultRetrieveResponse:
+    """Atomically fetches an owned entry and writes its RETRIEVE audit log row."""
+    service_client = get_service_role_client()
+
+    result = service_client.rpc(
+        "retrieve_vault_entry_audited",
+        {"p_user_id": user.id, "p_entry_id": str(entry_id)},
+    ).execute()
+
+    rows = result.data or []
+    if not rows:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Entry not found.",
         )
 
-    client.table("access_audit_log").insert(
-        {
-            "user_id": user.id,
-            "entry_id": entry_id,
-            "action": "RETRIEVE",
-        }
-    ).execute()
-
+    row = rows[0]
     return VaultRetrieveResponse(
-        uuid=result.data["id"],
-        encrypted_payload=result.data["encrypted_payload"],
+        uuid=str(row["id"]),
+        encrypted_payload=row["encrypted_payload"],
     )
 
 
 def get_vault_key(user: CurrentUser) -> VaultKeyResponse:
-    """
-    Returns the current user's wrapped_vault_key so the client can unwrap
-    the Vault Key using the KEK it derived at login. Uses the user-scoped
-    client, so RLS already restricts this to the caller's own row, there is
-    no need for an explicit ownership check here.
-    """
-    client = get_user_scoped_client(user)
+    """Returns the caller's wrapped_vault_key (explicitly scoped by user_id)."""
+    service_client = get_service_role_client()
 
     result = (
-        client.table("vault_keys")
+        service_client.table("vault_keys")
         .select("wrapped_vault_key")
         .eq("user_id", user.id)
         .maybe_single()

@@ -1,53 +1,71 @@
 """
-Auth routes: /auth/register, /auth/salt, /auth/login
+Auth routes: /auth/register, /auth/salt, /auth/login, /auth/refresh, /auth/rotate-password.
 
-See ADR 0005 and PRD section 3.5 for the design rationale. Business logic
-lives in service.py, this file only wires HTTP to it.
-
-Known limitation, worth tracking: /auth/salt is timing-safe (a non-existent
-email triggers a dummy Argon2id computation plus padding so latency roughly
-matches the found path), but its response content still differs (200+salt
-vs 404) between an existing and non-existing account. This closes the
-timing side channel specifically, it does not make the endpoint fully
-enumeration-proof. Hardening this further to always return 200 with a
-deterministic fake salt for unknown emails is a reasonable Phase 2 follow-up
-if this becomes a concern.
+See ADR 0005, ADR 0012, and PRD section 3.5 for the design rationale.
 """
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from src.auth.schemas import (
     LoginRequest,
     LoginResponse,
+    RefreshRequest,
+    RefreshResponse,
     RegisterRequest,
     RegisterResponse,
+    RotatePasswordRequest,
+    RotatePasswordResponse,
     SaltRequest,
     SaltResponse,
 )
-from src.auth.service import get_salt_for_email, login_user, register_user
+from src.auth.service import (
+    get_salt_for_email,
+    login_user,
+    refresh_session,
+    register_user,
+    rotate_password,
+)
+from src.core.auth_dependency import CurrentUser, get_current_user
+from src.core.rate_limit import rate_limit
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
-@router.post("/register", response_model=RegisterResponse, status_code=201)
+@router.post(
+    "/register",
+    response_model=RegisterResponse,
+    status_code=201,
+    dependencies=[Depends(rate_limit(max_requests=10, window_seconds=60))],
+)
 def register(payload: RegisterRequest) -> RegisterResponse:
     return register_user(payload)
 
 
-@router.post("/salt", response_model=SaltResponse)
+@router.post(
+    "/salt",
+    response_model=SaltResponse,
+    dependencies=[Depends(rate_limit(max_requests=30, window_seconds=60))],
+)
 def get_salt(payload: SaltRequest) -> SaltResponse:
     return get_salt_for_email(payload.email)
 
 
-@router.post("/login", response_model=LoginResponse)
+@router.post(
+    "/login",
+    response_model=LoginResponse,
+    dependencies=[Depends(rate_limit(max_requests=20, window_seconds=60))],
+)
 def login(payload: LoginRequest) -> LoginResponse:
     return login_user(payload)
 
-from fastapi import Depends  # add to existing import if not already there
 
-from src.auth.schemas import RotatePasswordRequest, RotatePasswordResponse  # add to existing import block
-from src.auth.service import rotate_password  # add to existing import block
-from src.core.auth_dependency import CurrentUser, get_current_user  # new import
+@router.post(
+    "/refresh",
+    response_model=RefreshResponse,
+    dependencies=[Depends(rate_limit(max_requests=30, window_seconds=60))],
+)
+def refresh(payload: RefreshRequest) -> RefreshResponse:
+    return refresh_session(payload)
 
 
 @router.post("/rotate-password", response_model=RotatePasswordResponse)

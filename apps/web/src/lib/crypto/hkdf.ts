@@ -2,30 +2,23 @@
  * HKDF Key Derivation
  *
  * The Root Key (output of Argon2id) is derived into two separate keys:
- * - Auth Hash -> sent to the server, re-hashed (bcrypt) there before storage
+ * - Auth Hash -> sent to the server, re-hashed (bcrypt by GoTrue) before storage
  * - KEK       -> NEVER leaves the client, used to unwrap the Vault Key (DEK)
  *
- * Domain separation: these two derivations use different `info` strings
- * ("auth-hash-v1" vs "kek-v1"). This is what guarantees that even though
- * both come from the same Root Key, one derivation cannot be used to
- * reconstruct the other.
+ * Domain separation comes from distinct `info` strings ("raksaka-auth-hash-v1"
+ * vs "raksaka-kek-v1").
  *
- * Why native SubtleCrypto (no extra library)?
- * - HKDF is already natively supported by the Web Crypto API. There is no
- *   reason to add a dependency, and its attack surface, for something that
- *   is already built in.
+ * Memory hygiene (PRD section 3.4):
+ * - deriveAuthHashAndRawKek() runs INSIDE the Argon2id Web Worker so the raw
+ *   Root Key bytes never cross into the main thread and are zeroed immediately
+ *   inside the worker.
+ * - importNonExtractableKek() runs on the main thread, imports the transferred
+ *   raw KEK buffer as a non-extractable CryptoKey, and zeroes the raw buffer
+ *   immediately in a finally block.
  */
 
 const AUTH_HASH_INFO = 'raksaka-auth-hash-v1';
 const KEK_INFO = 'raksaka-kek-v1';
-
-function hexToBytes(hex: string): Uint8Array {
-    const bytes = new Uint8Array(hex.length / 2);
-    for (let i = 0; i < bytes.length; i++) {
-        bytes[i] = parseInt(hex.substring(i * 2, i * 2 + 2), 16);
-    }
-    return bytes;
-}
 
 function bytesToHex(bytes: Uint8Array): string {
     return Array.from(bytes)
@@ -33,11 +26,9 @@ function bytesToHex(bytes: Uint8Array): string {
         .join('');
 }
 
-/**
- * Imports the Root Key (raw bytes) as HKDF key material. Non-extractable
- * by construction, per how SubtleCrypto treats HKDF base keys.
- */
-async function importRootKeyMaterial(rootKeyBytes: Uint8Array): Promise<CryptoKey> {
+async function importRootKeyMaterial(
+    rootKeyBytes: Uint8Array<ArrayBuffer>,
+): Promise<CryptoKey> {
     return crypto.subtle.importKey('raw', rootKeyBytes, 'HKDF', false, ['deriveBits']);
 }
 
@@ -45,12 +36,12 @@ async function deriveBits(
     rootKeyMaterial: CryptoKey,
     info: string,
     lengthBits: number,
-): Promise<Uint8Array> {
+): Promise<Uint8Array<ArrayBuffer>> {
     const bits = await crypto.subtle.deriveBits(
         {
             name: 'HKDF',
             hash: 'SHA-256',
-            salt: new Uint8Array(0), // HKDF salt intentionally empty: domain separation comes from `info`, not this salt
+            salt: new Uint8Array(new ArrayBuffer(0)),
             info: new TextEncoder().encode(info),
         },
         rootKeyMaterial,
@@ -59,36 +50,50 @@ async function deriveBits(
     return new Uint8Array(bits);
 }
 
+export type RawDerivedKeys = {
+    authHashHex: string;
+    kekRawBytes: Uint8Array<ArrayBuffer>;
+};
+
 export type DerivedKeys = {
-    authHashHex: string; // sent to the server as the "password"
-    kek: CryptoKey; // non-extractable, stays on the client, used to unwrap the Vault Key
+    authHashHex: string;
+    kek: CryptoKey;
 };
 
 /**
- * Derives the Root Key (hex, output of Argon2id) into Auth Hash + KEK.
- *
- * @param rootKeyHex hex string from deriveRootKeyHex() in argon2-client.ts
+ * Derives Auth Hash (hex) and raw KEK bytes from raw Root Key bytes.
+ * Intended to execute inside the Argon2id Web Worker so the Root Key never
+ * leaves the worker context.
  */
-export async function deriveAuthHashAndKek(rootKeyHex: string): Promise<DerivedKeys> {
-    const rootKeyBytes = hexToBytes(rootKeyHex);
+export async function deriveAuthHashAndRawKek(
+    rootKeyBytes: Uint8Array<ArrayBuffer>,
+): Promise<RawDerivedKeys> {
     const rootKeyMaterial = await importRootKeyMaterial(rootKeyBytes);
 
-    // Auth Hash: needs to be serialized as hex to be sent over HTTP JSON,
-    // so extractability is not a concern here since it must leave the client anyway.
     const authHashBytes = await deriveBits(rootKeyMaterial, AUTH_HASH_INFO, 256);
     const authHashHex = bytesToHex(authHashBytes);
+    authHashBytes.fill(0);
 
-    // KEK: re-imported as a non-extractable CryptoKey (extractable: false).
-    // The raw bytes are zeroed out immediately after (PRD section 3.4).
     const kekRawBytes = await deriveBits(rootKeyMaterial, KEK_INFO, 256);
-    const kek = await crypto.subtle.importKey(
-        'raw',
-        kekRawBytes,
-        { name: 'AES-GCM', length: 256 },
-        false, // extractable: false -> once it becomes a CryptoKey, it cannot be exported again
-        ['wrapKey', 'unwrapKey'],
-    );
-    kekRawBytes.fill(0); // zero out the raw buffer immediately (PRD section 3.4)
+    return { authHashHex, kekRawBytes };
+}
 
-    return { authHashHex, kek };
+/**
+ * Imports raw KEK bytes as a non-extractable AES-256-GCM CryptoKey and zeroes
+ * the input buffer unconditionally before returning.
+ */
+export async function importNonExtractableKek(
+    kekRawBytes: Uint8Array<ArrayBuffer>,
+): Promise<CryptoKey> {
+    try {
+        return await crypto.subtle.importKey(
+            'raw',
+            kekRawBytes,
+            { name: 'AES-GCM', length: 256 },
+            false,
+            ['wrapKey', 'unwrapKey'],
+        );
+    } finally {
+        kekRawBytes.fill(0);
+    }
 }

@@ -1,16 +1,16 @@
 """
-Auth dependency for RLS-scoped requests.
+Authentication dependency for protected API endpoints.
 
-/vault/* endpoints must never use the service-role client for reads/writes
-performed on behalf of a specific user, that would bypass RLS entirely.
-Instead we verify the caller's access token and hand back a Supabase client
-authenticated as that user, so auth.uid() in RLS policies resolves correctly.
+Verifies the caller's Supabase bearer token and returns a CurrentUser.
+Per ADR 0013, direct PostgREST access by the `authenticated` role is revoked;
+backend services use the service-role client with explicit user_id predicates
+and SECURITY DEFINER RPCs as the single enforced access boundary.
 """
 
 from dataclasses import dataclass
 
 from fastapi import Header, HTTPException, status
-from supabase import Client, create_client
+from supabase import create_client
 from supabase_auth.errors import AuthApiError
 
 from src.core.config import get_settings
@@ -23,16 +23,21 @@ class CurrentUser:
     access_token: str
 
 
-def get_current_user(authorization: str = Header(...)) -> CurrentUser:
-    if not authorization.startswith("Bearer "):
+def get_current_user(authorization: str | None = Header(default=None)) -> CurrentUser:
+    if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing or malformed Authorization header.",
         )
+
     token = authorization.removeprefix("Bearer ").strip()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or malformed Authorization header.",
+        )
 
     settings = get_settings()
-    # A short-lived, unauthenticated client purely to validate the token.
     verifier = create_client(settings.supabase_url, settings.supabase_anon_key)
     try:
         user_response = verifier.auth.get_user(token)
@@ -53,16 +58,3 @@ def get_current_user(authorization: str = Header(...)) -> CurrentUser:
         email=user_response.user.email,
         access_token=token,
     )
-
-
-def get_user_scoped_client(user: CurrentUser) -> Client:
-    """
-    Returns a fresh Supabase client (never cached/shared across requests)
-    authenticated as the given user via their access token. All table
-    queries made through this client are subject to RLS as that user,
-    exactly as if the request came directly from an authenticated browser.
-    """
-    settings = get_settings()
-    client = create_client(settings.supabase_url, settings.supabase_anon_key)
-    client.postgrest.auth(user.access_token)
-    return client

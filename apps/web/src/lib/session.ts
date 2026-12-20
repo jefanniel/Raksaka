@@ -1,7 +1,12 @@
+import type { BackendKdfParams } from './crypto/argon2-client';
+
 export type Session = {
     accessToken: string;
     refreshToken: string;
     userId: string;
+    email: string;
+    kdfSalt: string;
+    kdfParams: BackendKdfParams;
     kek: CryptoKey;
     vaultKey: CryptoKey | null;
 };
@@ -14,6 +19,13 @@ export function setSession(session: Session): void {
 
 export function getSession(): Session | null {
     return currentSession;
+}
+
+export function updateTokens(accessToken: string, refreshToken: string): void {
+    if (!currentSession) {
+        throw new Error('Cannot update tokens: no active session.');
+    }
+    currentSession = { ...currentSession, accessToken, refreshToken };
 }
 
 export function setVaultKey(vaultKey: CryptoKey): void {
