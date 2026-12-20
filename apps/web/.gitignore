@@ -32,6 +32,10 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!.env.local.example
+
+# copied WASM asset (generated from node_modules via copy:wasm)
+/public/wasm/qpdf.wasm
 
 # vercel
 .vercel

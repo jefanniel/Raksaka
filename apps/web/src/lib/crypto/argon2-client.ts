@@ -1,26 +1,17 @@
 /**
- * Argon2id Client Bridge
+ * Argon2id + HKDF Client Bridge
  *
- * Bridge from the main thread to worker.ts. Web Workers only communicate
- * via postMessage (async, message-based), not regular function calls. This
- * file wraps that into a Promise so it can be used like a normal async
- * function:
- *
- *   const hash = await deriveRootKeyHex(password, salt);
- *
- * Cost parameters (parallelism/iterations/memorySize) MUST match exactly
- * between:
- * - the real path (actual login/register)
- * - the dummy path (the /auth/salt endpoint when the email is not found,
- *   see PRD section 3.5)
- * If they differ, the timing-attack mitigation the PRD relies on is
- * effectively undone.
+ * Spawns a fresh isolated Web Worker per derivation call, validates any
+ * server-supplied KDF parameters against strict client-side minimum floors
+ * (preventing KDF downgrade attacks), imports the returned raw KEK buffer as a
+ * non-extractable CryptoKey (immediately zeroing the raw bytes), and
+ * unconditionally terminates the worker so no Root Key material lingers in
+ * memory (PRD section 3.4).
  */
 
 import type { Argon2WorkerRequest, Argon2WorkerResponse } from './worker';
+import { importNonExtractableKek, type DerivedKeys } from './hkdf';
 
-// Argon2id cost parameters. This is the SINGLE SOURCE OF TRUTH for these
-// numbers; the /auth/salt dummy-hash endpoint must use the exact same values.
 export const ARGON2_PARAMS = {
     parallelism: 1,
     iterations: 3,
@@ -28,77 +19,95 @@ export const ARGON2_PARAMS = {
     hashLength: 32, // 256-bit Root Key
 } as const;
 
-let worker: Worker | null = null;
+export const MIN_KDF_PARAMS = {
+    memory_kib: 65536,
+    iterations: 3,
+    parallelism: 1,
+    minSaltHexLength: 32, // 16 random bytes
+} as const;
 
-function getWorker(): Worker {
-    if (!worker) {
-        worker = new Worker(new URL('./worker.ts', import.meta.url));
-    }
-    return worker;
-}
-
-// Shape of kdf_params as returned by the backend's /auth/salt endpoint
-// (see SaltResponse / DEFAULT_KDF_PARAMS in the API). Field names differ
-// from ARGON2_PARAMS (snake_case, memory_kib vs memorySize) since they come
-// straight off the wire.
 export type BackendKdfParams = {
+    algorithm?: string;
     memory_kib: number;
     iterations: number;
     parallelism: number;
 };
 
+function validateKdfInputs(saltHex: string, backendParams?: BackendKdfParams): void {
+    if (saltHex.length < MIN_KDF_PARAMS.minSaltHexLength || !/^[0-9a-fA-F]+$/.test(saltHex)) {
+        throw new Error('Server returned invalid KDF salt parameters.');
+    }
+
+    if (!backendParams) return;
+
+    if (backendParams.algorithm && backendParams.algorithm !== 'argon2id') {
+        throw new Error(`Unsupported KDF algorithm: ${backendParams.algorithm}`);
+    }
+
+    if (
+        !Number.isInteger(backendParams.memory_kib) ||
+        backendParams.memory_kib < MIN_KDF_PARAMS.memory_kib ||
+        !Number.isInteger(backendParams.iterations) ||
+        backendParams.iterations < MIN_KDF_PARAMS.iterations ||
+        !Number.isInteger(backendParams.parallelism) ||
+        backendParams.parallelism < MIN_KDF_PARAMS.parallelism
+    ) {
+        throw new Error('Server returned KDF parameters below the minimum security threshold.');
+    }
+}
+
 /**
- * Runs Argon2id in the Web Worker and returns the Root Key as a hex string.
- *
- * By default uses ARGON2_PARAMS (the client's own defaults, used at
- * registration time when there is no account to fetch params from yet). At
- * login time, callers should instead pass the kdf_params returned by
- * /auth/salt, so accounts created under older cost parameters (e.g. after a
- * future migration) still derive the correct Root Key instead of silently
- * using the client's current defaults.
- *
- * IMPORTANT: the caller is responsible for dropping the reference to
- * `password` as soon as this resolves. JS strings are immutable so they
- * cannot truly be overwritten in memory, but at minimum it should not be
- * held onto longer than necessary.
+ * Runs Argon2id + HKDF inside a fresh Web Worker and returns the Auth Hash
+ * (hex) and a non-extractable KEK CryptoKey. The worker is always terminated
+ * once the call settles.
  */
-export function deriveRootKeyHex(
+export function deriveAuthHashAndKekFromPassword(
     password: string,
     saltHex: string,
     backendParams?: BackendKdfParams,
-): Promise<string> {
+): Promise<DerivedKeys> {
+    validateKdfInputs(saltHex, backendParams);
+
     const params = backendParams
         ? {
-            parallelism: backendParams.parallelism,
-            iterations: backendParams.iterations,
-            memorySize: backendParams.memory_kib,
-            hashLength: ARGON2_PARAMS.hashLength,
-        }
+              parallelism: backendParams.parallelism,
+              iterations: backendParams.iterations,
+              memorySize: backendParams.memory_kib,
+              hashLength: ARGON2_PARAMS.hashLength,
+          }
         : ARGON2_PARAMS;
 
     return new Promise((resolve, reject) => {
-        const w = getWorker();
+        const w = new Worker(new URL('./worker.ts', import.meta.url));
         const id = crypto.randomUUID();
 
-        const handleMessage = (event: MessageEvent<Argon2WorkerResponse>) => {
-            if (event.data.id !== id) return; // not the response for our request, ignore
-
+        const cleanup = () => {
             w.removeEventListener('message', handleMessage);
             w.removeEventListener('error', handleError);
+            w.terminate();
+        };
 
-            if (event.data.ok) {
-                resolve(event.data.hash);
-            } else {
+        const handleMessage = async (event: MessageEvent<Argon2WorkerResponse>) => {
+            if (event.data.id !== id) return;
+
+            cleanup();
+
+            if (!event.data.ok) {
                 reject(new Error(event.data.error));
+                return;
+            }
+
+            try {
+                const kekRawBytes = new Uint8Array(event.data.kekRawBuffer);
+                const kek = await importNonExtractableKek(kekRawBytes);
+                resolve({ authHashHex: event.data.authHashHex, kek });
+            } catch (err) {
+                reject(err instanceof Error ? err : new Error('Failed to import KEK.'));
             }
         };
 
-        // Without this, a worker construction/script-load failure (e.g. wrong
-        // path, blocked by CSP) causes the returned Promise to hang forever
-        // instead of rejecting, since no 'message' event will ever arrive.
         const handleError = (event: ErrorEvent) => {
-            w.removeEventListener('message', handleMessage);
-            w.removeEventListener('error', handleError);
+            cleanup();
             reject(new Error(`Argon2id worker failed to run: ${event.message}`));
         };
 
@@ -114,13 +123,4 @@ export function deriveRootKeyHex(
 
         w.postMessage(request);
     });
-}
-
-/**
- * Tears down the worker instance. Call this on component unmount if needed
- * to free resources, though for a single-page-flow this is usually optional.
- */
-export function terminateArgon2Worker(): void {
-    worker?.terminate();
-    worker = null;
 }
